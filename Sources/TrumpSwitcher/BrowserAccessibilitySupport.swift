@@ -62,7 +62,7 @@ final class BrowserAccessibilitySupport {
                 var raw: CFTypeRef?
                 guard AXUIElementCopyAttributeValue(root, attribute as CFString, &raw) == .success,
                       let raw, CFGetTypeID(raw) == CFBooleanGetTypeID() else { return nil }
-                return CFBooleanGetValue(raw as! CFBoolean)
+                return CFBooleanGetValue((raw as! CFBoolean))
             }, enable: { attribute in
                 guard !app.isTerminated, AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return false }
                 return AXUIElementSetAttributeValue(root, attribute as CFString, kCFBooleanTrue) == .success
@@ -89,7 +89,7 @@ final class BrowserAccessibilitySupport {
                 AXUIElementSetMessagingTimeout(entry.root, 0.003)
                 var raw: CFTypeRef?
                 if AXUIElementCopyAttributeValue(entry.root, entry.lease.attribute as CFString, &raw) == .success,
-                   let raw, CFGetTypeID(raw) == CFBooleanGetTypeID(), CFBooleanGetValue(raw as! CFBoolean) {
+                   let raw, CFGetTypeID(raw) == CFBooleanGetTypeID(), CFBooleanGetValue((raw as! CFBoolean)) {
                     _ = AXUIElementSetAttributeValue(entry.root, entry.lease.attribute as CFString, kCFBooleanFalse)
                 }
             }

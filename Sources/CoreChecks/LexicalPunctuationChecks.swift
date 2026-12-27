@@ -25,7 +25,7 @@ func lexicalPunctuationChecks(dictionary: LocalDictionary) -> Int {
         }
         func detect(_ text: String, settings: CorrectionSettings = CorrectionSettings()) -> String? {
             AutoCorrection.detect(text, recognizes: dictionary.recognizes,
-                recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff, settings: settings, convert: convert)?.text
+                recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff, protectsSpelling: dictionary.protectsSpelling, settings: settings, convert: convert)?.text
         }
         // The ё key differs between Apple Russian and Russian PC and
         // between ISO/ANSI positions. A layout change after that key must

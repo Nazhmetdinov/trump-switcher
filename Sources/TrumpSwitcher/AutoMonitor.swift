@@ -105,6 +105,7 @@ final class AutoMonitor {
         let read: (ReplacementPreflight.Cancellation, TimeInterval, ReplacementPreflight.OpaqueContext?) -> ReplacementPreflight.Result
         var cancellation: ReplacementPreflight.Cancellation
         let complete: (ReplacementPreflight.Result) -> BoundaryCompletion
+        let knownTextField: Bool
         let decisionDeadline: TimeInterval
         var inputBudget: PendingInputBudget
         var pinnedOpaqueContext: ReplacementPreflight.OpaqueContext?
@@ -488,6 +489,7 @@ final class AutoMonitor {
         }
         if let sourceID, sourceID != currentID {
             typingLanguage = nil
+            buffer.clearQuantityHint()
             transition = nil; recentSelectionProgress = nil; periodContinuation = nil
             // Enabled-source notifications refresh the catalogue separately.
             // A selection change alone does not need five synchronous TIS lists.
@@ -513,20 +515,35 @@ final class AutoMonitor {
         let text = printableText(event, key: key, currentTable: currentTable, currentID: currentID)
         let targetLayout: Layout = currentLayout == .russian ? .english : .russian
         lazy var otherTable = InputSources.sourceID(for: targetLayout, currentID: currentID).flatMap { keyboard.table($0) }
+        if !isAddressBoundary, buffer.phoneticAccent?.pending == true ||
+            (currentLayout == .english && key == Int64(kVK_ANSI_E) && event.flags.contains(.maskAlternate)) {
+            let physical = PhysicalKey(code: UInt16(clamping: key), shift: event.flags.contains(.maskShift),
+                option: event.flags.contains(.maskAlternate), capsLock: event.flags.contains(.maskAlphaShift))
+            if buffer.capturePhoneticKey(physical, payload: text, source: currentTable, target: otherTable) {
+                if buffer.isAccepting { receivedCharacters += 1 }
+                return true
+            }
+        }
+        let phoneticAccent = buffer.phoneticAccent
         let punctuationTable = !isSpace && !isAddressBoundary && settings.punctuation && text?.contains(where: { !$0.isLetter && !$0.isNumber }) == true
             ? otherTable : nil
         let ordinaryPunctuation = text.flatMap { value in punctuationTable.map {
             WordBoundary.isImmediate(value, mapped: currentTable.convert(value, to: $0),
                                      token: buffer.token, mappedToken: currentTable.convert(buffer.token, to: $0))
         }} ?? false
+        let followsQuantity = buffer.followsQuantity
         func detect(_ token: String, otherTable: KeyboardLayoutTable?) -> AutoCorrection? {
-            AutoCorrection.detect(token, recognizes: dictionary.recognizes, recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff,
+            AutoCorrection.detect(token, recognizes: dictionary.recognizes, recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff, protectsSpelling: dictionary.protectsSpelling, prefersRussianSpelling: dictionary.prefersRussianSpelling,
                 isAddress: addresses.recognizes, settings: settings, establishedLanguage: typingLanguage,
+                followsQuantity: followsQuantity,
                 exclusions: compiledExclusions, rules: compiledRules, convert: { value, target in
                     guard let to = target == currentLayout ? currentTable : otherTable else { return value }
                     let from = target == currentLayout ? otherTable : currentTable
-                    return from?.convert(value, to: to) ?? value
-                }, onKnownSource: { self.typingLanguage = $0 })
+                    return from?.convert(value, to: to, phoneticAccent: phoneticAccent) ?? value
+                }, onKnownSource: { language in
+                    self.typingLanguage = AutoCorrection.followingLanguage(language, for: token,
+                        previous: self.typingLanguage, newFieldOrLine: isAddressBoundary)
+                })
         }
         var ellipsisCorrection: AutoCorrection?
         if settings.punctuation, buffer.isAccepting, let text,
@@ -547,6 +564,7 @@ final class AutoMonitor {
             var boundaryHeld = false
             let replayingBoundary = replayLease != nil
             defer {
+                if isAddressBoundary { typingLanguage = nil }
                 // A held/replayed Tab has not reached the editor yet. Its
                 // eventual post, rather than this proposal, invalidates focus.
                 if key == Int64(kVK_Tab), !boundaryHeld, !replayingBoundary {
@@ -555,7 +573,7 @@ final class AutoMonitor {
             }
             guard event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { buffer.reset(); return true }
             let requiresCompleteWordVerification = buffer.requiresVerifiedText
-            guard let original = buffer.finishWord() else {
+            guard let original = buffer.finishWord(endingInSpace: isSpace && !awaitingContext) else {
                 incompleteWords += 1; decisionStatus = "Граница: нет полностью набранного слова"; return true
             }
             let token = original + (isPunctuation ? text! : "")
@@ -596,7 +614,8 @@ final class AutoMonitor {
             // raw focus identity separately from the resolved editable field.
             let expectedOpaqueFocus = focusedRole == kAXGroupRole ? focused : nil
             let previousSelection = recentSelectionProgress
-            let passBoundary = holdBoundary(boundaryEvent, pid: destinationPID, wordLength: original.count, read: { cancellation, deadline, pinnedOpaque in
+            let passBoundary = holdBoundary(boundaryEvent, pid: destinationPID, wordLength: original.count,
+                knownTextField: expectedField != nil, read: { cancellation, deadline, pinnedOpaque in
                 // Only immutable target data crosses to this read-only worker.
                 // The tap's runloop stays free to collect subsequent input.
                 let field: AXUIElement?
@@ -614,7 +633,7 @@ final class AutoMonitor {
             }) { [self] preflight in
             defer { longestDecisionMS = max(longestDecisionMS, (ProcessInfo.processInfo.systemUptime - started) * 1000) }
             let transactionID = pendingBoundary?.id
-            guard transactionID != nil, permitted, !awaitingContext, !IsSecureEventInputEnabled(), eligibleApplication()?.processIdentifier == destinationPID,
+            guard let inputDeadline = pendingBoundary?.inputBudget.deadline, transactionID != nil, permitted, !awaitingContext, !IsSecureEventInputEnabled(), eligibleApplication()?.processIdentifier == destinationPID,
                   self.pid == destinationPID, InputSources.currentID() == currentID else {
                 decisionStatus = "Контекст, раскладка или разрешение изменились перед заменой"
                 return .pass
@@ -684,7 +703,8 @@ final class AutoMonitor {
                 decisionStatus = "Ввод / приложение изменилось перед заменой"; return .pass
             }
             if let opaqueContext {
-                switch ReplacementPreflight.opaqueIdentityStatus(opaqueContext, pid: destinationPID) {
+                switch ReplacementPreflight.opaqueIdentityStatus(opaqueContext, pid: destinationPID,
+                    budget: BoundaryReadTiming.budget(until: inputDeadline, at: ProcessInfo.processInfo.systemUptime, limit: 0.025)) {
                 case .current: break
                 case .unavailable:
                     decisionStatus = "Ожидается подтверждение прежнего поля"
@@ -744,14 +764,16 @@ final class AutoMonitor {
             // The background result is a snapshot, not permission to edit a
             // later field in the same process. Revalidate it at the write edge.
             if let replacementContext,
-               !ReplacementPreflight.isCurrent(replacementContext, original: observedOriginal, pid: destinationPID) {
+               !ReplacementPreflight.isCurrent(replacementContext, original: observedOriginal,
+                                               pid: destinationPID, deadline: inputDeadline) {
                 restoreSource()
                 changedEditorWords += 1
                 decisionStatus = "Фокус / текст изменился перед заменой"
                 return .pass
             }
             if let opaqueContext {
-                switch ReplacementPreflight.opaqueIdentityStatus(opaqueContext, pid: destinationPID) {
+                switch ReplacementPreflight.opaqueIdentityStatus(opaqueContext, pid: destinationPID,
+                    budget: BoundaryReadTiming.budget(until: inputDeadline, at: ProcessInfo.processInfo.systemUptime, limit: 0.025)) {
                 case .current: break
                 case .unavailable:
                     restoreSource()
@@ -797,7 +819,8 @@ final class AutoMonitor {
             // All events and the fence exist before any deletion. No yield
             // between Backspace, replacement characters and the boundary.
             layout = correction.layout
-            typingLanguage = correction.layout
+            typingLanguage = AutoCorrection.followingLanguage(correction.layout, for: correction.text,
+                previous: typingLanguage, newFieldOrLine: isAddressBoundary)
             sourceID = replacementTable.id
             transition = QueuedLayoutTransition.committed(previous: currentTable, target: replacementTable,
                 boundary: boundaryEvent.timestamp, selectedAt: DispatchTime.now().uptimeNanoseconds, preserving: transition)
@@ -918,6 +941,8 @@ final class AutoMonitor {
                 return .pass
             }
             switch ReplacementPreflight.opaqueIdentityStatus(context, pid: destinationPID,
+                budget: BoundaryReadTiming.budget(until: min(transaction.decisionDeadline, transaction.inputBudget.deadline),
+                                                  at: ProcessInfo.processInfo.systemUptime, limit: 0.025),
                 previousSelection: continuation.selectionProgress, expectedCaretBounds: continuation.expectedCaretBounds) {
             case .current: break
             case .unavailable:
@@ -967,6 +992,7 @@ final class AutoMonitor {
     /// Do not synchronously query a text editor from the tap holding its next
     /// event. Its preceding key can still be waiting for that tap to return.
     private func holdBoundary(_ event: CGEvent, pid: pid_t, wordLength: Int = 0,
+                              knownTextField: Bool = false,
                               read: @escaping (ReplacementPreflight.Cancellation, TimeInterval, ReplacementPreflight.OpaqueContext?) -> ReplacementPreflight.Result,
                               complete: @escaping (ReplacementPreflight.Result) -> BoundaryCompletion) -> Bool {
         guard let copy = event.copy() else { return true }
@@ -979,7 +1005,7 @@ final class AutoMonitor {
         let createdAt = ProcessInfo.processInfo.systemUptime
         pendingBoundary = HeldBoundary(id: serial, pid: pid, event: copy, read: read,
             cancellation: ReplacementPreflight.Cancellation(), complete: complete,
-            decisionDeadline: createdAt + Self.pendingReadTimeout,
+            knownTextField: knownTextField, decisionDeadline: createdAt + Self.pendingReadTimeout,
             inputBudget: PendingInputBudget(startedAt: createdAt, idleTimeout: Self.pendingDecisionTimeout))
         finalBoundaryResults.begin(id: serial, processID: pid, characterCount: wordLength)
         // A boundary replayed from a backlog already has typing behind it.
@@ -1024,7 +1050,12 @@ final class AutoMonitor {
         guard deliveryFence == nil, pendingBoundary?.id == serial,
               pendingBoundary?.probeStarted == false else { return }
         pendingBoundary?.probeStarted = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.002) { [weak self] in
+        // Still yield the event tap before reading AX. A known text field
+        // can prove delivery by matching the full word; an opaque editor or
+        // a follow-up read keeps the previous minimum delay.
+        let timing = BoundaryReadTiming(start: ProcessInfo.processInfo.systemUptime,
+            knownTextField: pendingBoundary?.knownTextField == true, retry: pendingBoundary?.pinnedOpaqueContext != nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + timing.initialDelay) { [weak self] in
             guard let self, let pending = self.pendingBoundary, pending.id == serial else { return }
             self.replacementProbeQueue.async { [weak self] in
                 // Never inspect main-thread queue/generation state from this
@@ -1034,7 +1065,11 @@ final class AutoMonitor {
                 let result = pending.read(pending.cancellation,
                     min(pending.decisionDeadline, pending.inputBudget.deadline), pending.pinnedOpaqueContext)
                 pending.cancellation.cancel()
-                DispatchQueue.main.async { [weak self] in
+                let delay: TimeInterval
+                if case .unavailable = result {
+                    delay = timing.completionDelay(opaque: true, at: ProcessInfo.processInfo.systemUptime)
+                } else { delay = 0 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                     guard let self, self.tap != nil, let pending = self.pendingBoundary,
                           pending.id == serial else { return }
                     // A queued completion can run before the timer even after
@@ -1578,6 +1613,7 @@ final class AutoMonitor {
 
     private func invalidateFocus() {
         typingLanguage = nil
+        buffer.clearQuantityHint()
         contextGeneration &+= 1; permission.begin(); focusResetPending = true; settlingSnapshots = 0
         transition = nil; recentSelectionProgress = nil; periodContinuation = nil
         // Mouse/Tab hasn't reached the editor while its tap callback is running.
@@ -1678,6 +1714,7 @@ final class AutoMonitor {
                 identityChanged: changed, sameLogicalField: sameIdentifiedField)
             if actualFieldChanged {
                 typingLanguage = nil
+                buffer.clearQuantityHint()
                 recentSelectionProgress = nil
                 let wasPending = hasPendingInput
                 if wasPending, FocusTracking.shouldCancelInput(

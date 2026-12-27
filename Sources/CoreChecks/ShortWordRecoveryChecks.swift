@@ -73,7 +73,8 @@ func shortWordRecoveryChecks(dictionary: LocalDictionary) -> Int {
                     let result = AutoCorrection.detect(wrong, recognizes: dictionary.recognizes,
                         establishedLanguage: context, convert: convert)
                     let protectedAbbreviation = context == .english && ["vs", "dj", "kb", "jr", "bp", "ye", "ds"].contains(wrong.lowercased())
-                    expect(isEnglishWord || protectedAbbreviation ? result == nil : result?.text == word, "physical short word mapping: " + englishID + "/" + russianID + " " + word)
+                    let englishLetter = context == .english && wrong.utf8.count == 1 && wrong.first?.isLetter == true
+                    expect(isEnglishWord || protectedAbbreviation || englishLetter ? result == nil : result?.text == word, "physical short word mapping: " + englishID + "/" + russianID + " " + word)
                 }
                 var settings = CorrectionSettings(); settings.shortWords = false
                 if word.count <= 2 {

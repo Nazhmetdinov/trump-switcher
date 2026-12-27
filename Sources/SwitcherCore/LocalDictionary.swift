@@ -40,6 +40,8 @@ public final class LocalDictionary {
     private let englishBritish: PackagedSpeller?
     private let russianFrequency: Set<String>
     private let englishFrequency: Set<String>
+    private let forbiddenRussian: Set<String>
+    private let shortPunctuationSpellings: [String: Bool]
     private let russianCompounds: Set<String>
     private let englishCompounds: Set<String>
     private let russianShape: LexicalShape
@@ -74,24 +76,56 @@ public final class LocalDictionary {
         russianFrequency = frequency("ru")
         englishFrequency = frequency("en")
         let koi8 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.KOI8_R.rawValue)))
-        russianCompounds = CompoundWords.load(directory: dataDirectory, name: "ru_modern", encoding: koi8,
-            layout: .russian).union(CompoundWords.commonRussian)
-        englishCompounds = CompoundWords.load(directory: dataDirectory, name: "en_GB", encoding: .utf8,
-            layout: .english)
+        let russianEntries = CompoundWords.load(directory: dataDirectory, name: "ru_modern", encoding: koi8, layout: .russian)
+        forbiddenRussian = russianEntries.forbidden
+        // Some Hunspell affix searches are surprisingly expensive even on
+        // three letters. Resolve the bounded set of short words plus a dot
+        // or comma key once from the loaded dictionary. No user input is kept.
+        var shortSpellings = [String: Bool]()
+        if let russianModern {
+            for word in AutoCorrection.shortRussian {
+                for ending in ["ю", "б"] {
+                    let candidate = word + ending
+                    shortSpellings[candidate] = Self.rawSpelling(candidate, in: russianModern)
+                }
+            }
+        }
+        shortPunctuationSpellings = shortSpellings
+        russianCompounds = russianEntries.words.union(CompoundWords.commonRussian).subtracting(forbiddenRussian)
+        let englishEntries = CompoundWords.load(directory: dataDirectory, name: "en_GB", encoding: .utf8, layout: .english)
+        englishCompounds = englishEntries.words.union(["co-worker", "re-enter"]).subtracting(englishEntries.forbidden)
         russianShape = LexicalShape(words: russianFrequency)
         englishShape = LexicalShape(words: englishFrequency)
         system = includeSystem ? SystemDictionary() : nil
     }
 
+    /// Avoid normalizing the same word twice (or invoking Foundation for
+    /// already lowercase keyboard input). Other scripts, typographic quotes
+    /// and decomposed accents still use the full Unicode normalization path.
+    private static func normalized(_ word: String) -> String? {
+        guard !word.isEmpty else { return nil }
+        var length = 0, uppercase = false
+        for scalar in word.unicodeScalars {
+            switch scalar.value {
+            case 97...122, 0x430...0x44f, 0x451, 39: break
+            case 65...90, 0x410...0x42f, 0x401: uppercase = true
+            default:
+                guard word.count <= 48, word.allSatisfy({ $0.isLetter || $0 == "'" || $0 == "’" }) else { return nil }
+                return word.precomposedStringWithCanonicalMapping.lowercased().replacingOccurrences(of: "’", with: "'")
+            }
+            length += 1
+            if length > 48 { return nil }
+        }
+        return uppercase ? word.lowercased() : word
+    }
+
     public func recognizes(_ word: String, _ layout: Layout) -> Bool {
-        if word.contains(where: { LexicalNormalization.hyphenCharacters.contains($0) }) { return recognizesCompound(word, layout) }
-        guard (1...48).contains(word.count), word.allSatisfy({ $0.isLetter || $0 == "'" || $0 == "’" }) else { return false }
-        let normalized = word.precomposedStringWithCanonicalMapping.lowercased().replacingOccurrences(of: "’", with: "'")
+        guard let normalized = Self.normalized(word) else {
+            return word.contains(where: LexicalNormalization.hyphenCharacters.contains) && recognizesCompound(word, layout)
+        }
         if layout == .russian && Self.rejectedRussianFrequencyTokens.contains(normalized) { return false }
-        if recognizesCommon(normalized, layout) { return true }
-        // Short forms in the large Russian source are frequently abbreviations
-        // (ФКУ etc.), not evidence against "are" typed on a Cyrillic keyboard.
-        // Common short words still come from the base lists and explicit rules.
+        if common(normalized, layout) { return true }
+        // Short entries include abbreviations such as ФКУ, which would mask "are".
         if layout == .russian && normalized.count < 5 { return false }
         let supplementary = layout == .russian ? russianModern : englishBritish
         let shape = layout == .russian ? russianShape : englishShape
@@ -99,20 +133,32 @@ public final class LocalDictionary {
     }
 
     /// Stronger evidence for a fragment obtained by stripping a potential б/ю/ж.
-    /// Supplementary rare forms must not manufacture punctuation ambiguity.
     public func recognizesCommon(_ word: String, _ layout: Layout) -> Bool {
-        if word.contains(where: { LexicalNormalization.hyphenCharacters.contains($0) }) { return recognizesCompound(word, layout) }
-        guard (1...48).contains(word.count), word.allSatisfy({ $0.isLetter || $0 == "'" || $0 == "’" }) else { return false }
-        let normalized = word.precomposedStringWithCanonicalMapping.lowercased().replacingOccurrences(of: "’", with: "'")
+        guard let normalized = Self.normalized(word) else {
+            return word.contains(where: LexicalNormalization.hyphenCharacters.contains) && recognizesCompound(word, layout)
+        }
         if layout == .russian && Self.rejectedRussianFrequencyTokens.contains(normalized) { return false }
+        return common(normalized, layout)
+    }
+
+    private func common(_ normalized: String, _ layout: Layout) -> Bool {
         let frequency = layout == .russian ? russianFrequency : englishFrequency
         if frequency.contains(normalized) || CommonNames.recognizes(normalized, layout) ||
             SupplementalWords.recognizes(normalized, layout) { return true }
-        // Do not capitalize every candidate to make Hunspell accept it: this
-        // licenses acronyms such as ФФПР as lowercase gibberish and suppresses
-        // real English words. Product/person names have an explicit lexicon.
+        // Do not capitalize every candidate to make Hunspell accept it.
         if (layout == .russian ? russian : english)?.recognizes(normalized) == true { return true }
         return system?.recognizes(normalized, layout) == true
+    }
+
+    /// Secondary evidence only in a recognized Russian phrase with Russian
+    /// priority. Keep English frequency words, technical names and initialisms
+    /// eligible. A dictionary abbreviation must never become a positive target.
+    public func prefersRussianSpelling(_ original: String, _ english: String) -> Bool {
+        let target = english.lowercased()
+        guard (3...8).contains(original.count), !englishFrequency.contains(target),
+              !CommonNames.recognizes(target, .english), !SupplementalWords.recognizes(target, .english),
+              !forbiddenRussian.contains(original.lowercased()) else { return false }
+        return russianModern?.recognizes(original) == true
     }
 
     /// Identify only the newly admitted backoff tier. Existing strict/common
@@ -125,6 +171,22 @@ public final class LocalDictionary {
         guard !shape.permits(normalized), shape.permitsBackoff(normalized),
               !recognizesCommon(normalized, layout) else { return false }
         return (layout == .russian ? russianModern : englishBritish)?.recognizes(normalized) == true
+    }
+
+    /// Negative evidence only. A rare spelling may prevent the invention of
+    /// a domain or a split without becoming a new automatic replacement.
+    public func protectsSpelling(_ word: String, _ layout: Layout) -> Bool {
+        guard (2...48).contains(word.count), word.allSatisfy(\.isLetter) else { return false }
+        if layout == .russian {
+            if forbiddenRussian.contains(word.lowercased()) { return true }
+            if word.utf8.count <= 6, let cached = shortPunctuationSpellings[word] { return cached }
+        }
+        return Self.rawSpelling(word, in: layout == .russian ? russianModern : englishBritish)
+    }
+
+    private static func rawSpelling(_ word: String, in speller: PackagedSpeller?) -> Bool {
+        return speller?.recognizes(word) == true ||
+            (word.first?.isLowercase == true && speller?.recognizes(word.prefix(1).uppercased() + word.dropFirst()) == true)
     }
 
     private func recognizesCompound(_ word: String, _ layout: Layout) -> Bool {

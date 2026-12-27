@@ -61,6 +61,26 @@ enum ApplicationConfigurationChecks {
         try encoder.encode(configured).write(to: file, options: .atomic)
         expect(try SettingsFile.read(file) == configured, "exported settings import without lost fields")
         expect(PreferencesStore(defaults: defaults).settings == configured, "lists and chosen layouts survive reload")
+        for bits in 0..<512 {
+            var mode = CorrectionSettings()
+            mode.automatic = bits & 1 != 0
+            mode.toRussian = bits & 2 != 0
+            mode.toEnglish = bits & 4 != 0
+            let recovery = bits & 8 != 0, paused = bits & 16 != 0, trusted = bits & 32 != 0
+            let shortcut = bits & 64 != 0, layouts = bits & 128 != 0, dictionaries = bits & 256 != 0
+            let desired = SettingsState.requested(mode, recovery: recovery, paused: paused, trusted: trusted,
+                shortcut: shortcut, layouts: layouts, dictionaries: dictionaries)
+            let available = trusted && !recovery && !paused
+            let shouldStart = available && mode.automatic && (mode.toRussian || mode.toEnglish) && layouts && dictionaries
+            expect((desired == .ready) == shouldStart, "start only with access, direction, both layouts and dictionaries")
+            expect(desired.needsBrowserSupport(shortcut: shortcut) == (shouldStart || (available && shortcut)),
+                   "browser access requires an available manual or automatic operation")
+            expect(desired.actual(running: false) == (shouldStart ? .unavailable : desired),
+                   "stopped tap cannot report ready or mask the reason for an intentional stop")
+            expect((desired == .disabled) == (available && !mode.automatic && shortcut),
+                   "manual mode is advertised only when the shortcut works")
+            expect((desired == .paused) == (paused && !recovery), "pause takes precedence over manual mode")
+        }
         expect(defaults.synchronize(), "isolated preferences flush for independent-process check")
         let preferencesChild = Process(), preferencesOutput = Pipe()
         preferencesChild.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
@@ -151,6 +171,12 @@ enum ApplicationConfigurationChecks {
         do { _ = try ApplicationInstanceLease.acquire(in: malicious); preconditionFailure("Symlink accepted as lock") } catch { checks += 1 }
 
         NSApplication.shared.setActivationPolicy(.prohibited)
+        let manual = TextAccess()
+        manual.settings = configured
+        expect(!manual.permitsApplication("LOCAL.EXAMPLE.EDITOR"), "manual conversion respects case-insensitive app exclusions")
+        expect(!manual.permitsApplication("com.apple.Terminal") && !manual.permitsApplication("com.apple.Passwords"),
+               "manual conversion keeps built-in exclusions")
+        expect(manual.permitsApplication("local.example.editor2"), "manual app exclusions use the full bundle identifier")
         expect(LaunchAtLogin.state(for: .notFound) == .off, "first registration remains available when mainApp reports notFound")
         expect(LaunchAtLogin.state(for: .notRegistered) == .off, "unregistered login item is off")
         expect(LaunchAtLogin.state(for: .enabled) == .on, "only enabled login service is on")
@@ -260,6 +286,10 @@ enum ApplicationConfigurationChecks {
         ruleTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         expect(source.stringValue == "mytest" && target.stringValue == "привет", "selecting a rule populates its edit form")
         let language = views.compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityLabel() == "Язык текста замены" }!
+        language.selectItem(at: 0)
+        target.stringValue = "123"; send(button("saveRule"))
+        expect(store.settings.rules.last?.output == "привет" && target.stringValue == "123",
+               "explicit automatic language selection does not silently reuse the previous rule language")
         language.selectItem(at: 2)
         target.stringValue = "hello"; send(button("saveRule"))
         expect(store.settings.rules.last?.id == id && store.settings.rules.last?.output == "hello" && store.settings.rules.last?.russian == false,
@@ -269,8 +299,16 @@ enum ApplicationConfigurationChecks {
         ruleTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         send(button("remove:", tag: 2))
         expect(store.settings.rules == configured.rules, "rule removal retains unrelated rules")
+        source.stringValue = "GIT"; target.stringValue = "тест"; send(button("saveRule"))
+        expect(store.settings.rules.last?.input == "GIT" &&
+               views.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("заблокирована правилом") },
+               "a saved replacement hidden by a word exclusion is identified")
+        ruleTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        send(button("remove:", tag: 2))
+        expect(store.settings.rules == configured.rules, "conflicting rule removal leaves earlier entries intact")
         let expectedStates: [(SettingsState, String)] = [(.ready,"Готов к работе"),(.disabled,"Автоматическое исправление выключено"),
             (.paused,"Исправления на паузе"),(.needsAccess,"Нужно разрешение macOS"),(.unavailable,"Исправление пока недоступно"),
+            (.noShortcut,"Ручное сочетание клавиш недоступно"),(.needsDictionaries,"Не загрузились встроенные словари"),
             (.noDirection,"Не выбран язык исправления"),(.needsLayouts,"Добавьте русскую и английскую раскладки"),
             (.needsSettingsRecovery,"Не удалось загрузить сохранённые настройки")]
         for (next, text) in expectedStates {

@@ -31,9 +31,11 @@ public enum Conversion {
         return latin ? .russian : .english
     }
 
+    private static let toRussian = Dictionary(uniqueKeysWithValues: zip(english, russian))
+    private static let toEnglish = Dictionary(uniqueKeysWithValues: zip(russian, english))
+
     public static func convert(_ text: String, to target: Layout) -> String {
-        let pairs = target == .russian ? zip(english, russian) : zip(russian, english)
-        let map = Dictionary(uniqueKeysWithValues: pairs)
+        let map = target == .russian ? toRussian : toEnglish
         return String(text.map { map[$0] ?? $0 })
     }
 

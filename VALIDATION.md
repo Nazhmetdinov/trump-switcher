@@ -1,5 +1,91 @@
 # Trump Switcher verification
 
+## 0.6.56 · build 95 · local verification
+
+The 418 flagged Russian originals from 0.6.55 were tested in six combinations
+of language hint and Russian priority. All 418 have competing physical-key
+readings. A spelling veto filters 65 unmatched bracket/quote cases and 6
+unintended splits. It leaves 347 changes with no language hint. With both
+Russian priority and a Russian phrase, 139 of 418 originals are protected,
+leaving 279 changes. An established English phrase keeps all 418 prior English
+readings. A separate 836-case title/uppercase sweep covered Shift mappings.
+These counts measure an adversarial set, not a population error rate.
+
+Word-level comparisons across 575,478 Russian and 292,568 English entries
+showed zero lost exact recoveries, zero new edits of valid originals and zero
+wrong-output recoveries. Exact totals stayed at 483,375 and 93,669. The
+English control still has 111 ambiguous original spellings. A separate
+229,400-row challenge was byte-identical to 0.6.55. It includes 400 repeated
+literal changes involving isolated keys or command tokens. A broader veto
+was rejected because it broke 32 transitions involving in, of, if and us.
+The quantity hint is restricted to the next word after a typed integer
+and a space. It carries no number or text across word boundaries.
+
+The release target passed 555,016 core checks including 1,026 source
+collision and 80 read-scheduling checks. The input queue model exercised
+8,208 schedules. The six frequency rows below were unchanged. A synthetic
+empty-worker timing probe with 100 samples per path measured 3.043 ms
+median before and 0.009 ms after removing a fixed delay for known fields.
+The opaque fallback remained at 3.031 ms. This measures dispatch overhead
+only. Real editor response, focus changes, event delivery and input source
+selection can add latency. No input was sent to other applications. Intel
+verification covers cross-compilation, architecture and packaging only.
+
+The final layout matrix passed 3,413,446 cases. Three alternating local
+release-mode comparisons of 18,400 decisions per version and layout with
+Russian priority gave these medians across runs (microseconds). The
+detector uses warmed dictionaries. System load varied during the runs.
+
+| Keyboard | 0.6.55 median | 0.6.56 median | 0.6.55 p95 | 0.6.56 p95 |
+|---|---:|---:|---:|---:|
+| Russian | 11.17 | 7.08 | 181.08 | 32.46 |
+| Russian PC | 20.29 | 11.08 | 238.54 | 36.67 |
+
+## 0.6.55 · build 94 · local verification
+
+The Apple Silicon test target passed 544,347 core checks, including 1,116
+language-context and ambiguity checks and 134 physical accent checks. The
+queue model exercised 8,208 schedules. The local matrix passed 3,413,446
+decisions on 5,000 sampled words per language with Apple layout tables.
+The matrix excludes ambiguous punctuation and uses a separate physical
+accent audit for Russian Phonetic. These are deterministic test counts.
+They cannot predict typing accuracy in a particular editor.
+
+| Target and layout | Exact | Competing source words | Skipped or ambiguous | Wrong output | Changed valid input |
+|---|---:|---:|---:|---:|---:|
+| RU, Russian | 49,547 | 50 | 402 | 0 | 0 |
+| RU, Russian PC | 49,547 | 50 | 402 | 0 | 0 |
+| RU, Russian Phonetic | 47,743 | 2,121 | 135 | 0 | 0 |
+| EN, Russian | 29,925 | 75 | 0 | 0 | 0 |
+| EN, Russian PC | 29,925 | 75 | 0 | 0 | 0 |
+| EN, Russian Phonetic | 25,658 | 4,342 | 0 | 0 | 0 |
+
+This table uses the bundled frequency lists, excluding one rejected RU
+entry. Cyrillic ё in a phonetic target is tested through the actual stateful
+keyboard translator. Of 843 forms, 819 converted and 24 stayed untouched
+when the accent was unresolved. On Russian PC, 15 of 121 punctuation
+fixtures kept the visible comma or question mark. The other 106 matched
+the physical target, as did all 121 on standard Russian.
+
+A separate broad headword comparison used Russian and ABC. It includes
+rare names, abbreviations, disallowed forms and words outside the positive
+dictionary. The final compound rule was rechecked on all 24,188 hyphenated
+headwords. The RU wrong-layout sample gave 483,375 exact recoveries and
+92,103 abstentions in 575,478 attempts. The EN sample gave 93,669 exact
+recoveries, 198,898 abstentions and one identical spelling in 292,568
+attempts. No attempted recovery produced a different word. In the converse
+control 418 Russian and 111 English originals triggered changes. These
+collisions include strings like шт / in and f / а. A language hint can
+help, but isolated inputs can have two valid interpretations.
+
+To reproduce the core checks on a supported Mac, run `bash scripts/build.sh`.
+Use the resulting `.build/release/CoreChecks` with `--audit-vocabulary`,
+`--audit-vocabulary-matrix --matrix-words 5000`, `--audit-punctuation`
+and `--benchmark-input-performance` separately. The broad headword corpus
+and generated inflections are additional local samples. No third-party
+app received keystrokes. Intel verification covers cross-compilation and
+the package, with hardware testing outstanding.
+
 ## 0.6.54 · build 93 · 2026-11-19
 
 On Apple Silicon, the release build passed 516,231 core checks, 240 native

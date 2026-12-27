@@ -35,15 +35,32 @@ public struct AutoCorrection {
     private static func knownShort(_ word: String, _ layout: Layout) -> Bool {
         (layout == .russian ? shortRussian : shortEnglish).contains(word.lowercased())
     }
+    /// Only a language hint crosses word boundaries. A product name inside
+    /// Russian prose is not evidence that the author switched to English.
+    public static func followingLanguage(_ language: Layout, for token: String,
+                                         previous: Layout?, newFieldOrLine: Bool = false) -> Layout? {
+        guard !newFieldOrLine else { return nil }
+        let end = token.reversed().first { !")]}'\"»”’".contains($0) }
+        if let end, ".!?…".contains(end) { return nil }
+        if language == .english && previous != .english {
+            let name = token.trimmingCharacters(in: .punctuationCharacters)
+            if CommonNames.recognizes(name, .english) { return previous }
+        }
+        return language
+    }
+
     /// Exact exclusions win over explicit rules, which win over the dictionary.
     /// Physical conversion is injected by the macOS app; the default is the PC
     /// fixture used by portable/manual conversion checks.
     public static func detect(_ token: String, recognizes rawRecognizes: (String, Layout) -> Bool,
                               recognizesFragment rawRecognizesFragment: ((String, Layout) -> Bool)? = nil,
                               recognizesBackoff: ((String, Layout) -> Bool)? = nil,
+                              protectsSpelling: ((String, Layout) -> Bool)? = nil,
+                              prefersRussianSpelling: ((String, String) -> Bool)? = nil,
                               isAddress: (String) -> Bool = AddressRecognizer.shared.recognizes,
                               settings: CorrectionSettings = CorrectionSettings(),
                               establishedLanguage: Layout? = nil,
+                              followsQuantity: Bool = false,
                               exclusions compiledExclusions: CompiledExclusions? = nil,
                               rules compiledRules: CompiledCorrectionRules? = nil,
                               convert: (String, Layout) -> String = { Conversion.convert($0, to: $1) },
@@ -76,24 +93,27 @@ public struct AutoCorrection {
             }
         }
         func split(_ value: String) -> (String, String, String) {
-            var core = value; var prefix = ""; var suffix = ""
-            while let char = core.first, opening.contains(char) { prefix.append(core.removeFirst()) }
-            while let char = core.last, closing.contains(char) { suffix.insert(core.removeLast(), at: suffix.startIndex) }
-            return (prefix, core, suffix)
+            var body = value[...]
+            while let char = body.first, opening.contains(char) { body.removeFirst() }
+            while let char = body.last, closing.contains(char) { body.removeLast() }
+            if body.startIndex == value.startIndex && body.endIndex == value.endIndex { return ("", value, "") }
+            return (String(value[..<body.startIndex]), String(body), String(value[body.endIndex...]))
         }
         // Adapt RuSwitcher's two-sided never-convert policy: an exclusion
         // entered in its intended spelling also protects a wrong-layout token.
         // Apply only after choosing a result; filtering competing candidates
         // earlier could turn an ambiguity into an incorrect partial correction.
         func makeResult(_ text: String, _ layout: Layout, exactCase: Bool = false) -> AutoCorrection? {
-            guard !exclusions.contains(text) else { return nil }
-            let core = split(text).1
-            guard core == text || !exclusions.contains(core) else { return nil }
+            if !exclusions.isEmpty {
+                guard !exclusions.contains(text) else { return nil }
+                let core = split(text).1
+                guard core == text || !exclusions.contains(core) else { return nil }
+            }
             let output = exactCase ? text : LexicalNormalization.hyphens(text)
             return AutoCorrection(text: output, layout: layout, preservesExactCase: exactCase)
         }
         let (prefix, stem, suffix) = split(token)
-        guard !exclusions.contains(stem) else { return nil }
+        guard stem == token || !exclusions.contains(stem) else { return nil }
         var variants = settings.punctuation && stem != token ? [("", token, ""), (prefix, stem, suffix)] : [("", token, "")]
         if settings.punctuation, !prefix.isEmpty, !suffix.isEmpty {
             // Opening quote/bracket keys can be э/х while the final sign really
@@ -102,13 +122,15 @@ public struct AutoCorrection {
             variants.append((prefix, String(token.dropFirst(prefix.count)), ""))
         }
         if settings.punctuation, stem != token, prefix.count + suffix.count <= 12 {
-            for leading in 0...prefix.count {
-                for trailing in 0...suffix.count {
-                    let before = String(prefix.prefix(leading)), after = String(suffix.suffix(trailing))
-                    let input = String(token.dropFirst(leading).dropLast(trailing))
-                    if !input.isEmpty, !variants.contains(where: { $0.0 == before && $0.1 == input && $0.2 == after }) {
-                        variants.append((before, input, after))
-                    }
+            let head = prefix.count, tail = suffix.count
+            for leading in 0...head {
+                let before = String(prefix.prefix(leading))
+                for trailing in 0...tail {
+                    // The corners above have priority for exact user rules.
+                    // All remaining (leading, trailing) offsets are unique.
+                    if (leading == 0 || leading == head) && (trailing == 0 || trailing == tail) { continue }
+                    let input = token.dropFirst(leading).dropLast(trailing)
+                    if !input.isEmpty { variants.append((before, String(input), String(suffix.suffix(trailing)))) }
                 }
             }
         }
@@ -131,7 +153,16 @@ public struct AutoCorrection {
                 return makeResult(before + rule.output + after, rule.layout, exactCase: true)
             }
         }
+        // A Russian language hint alone cannot distinguish шт from in.
+        // A number directly before the unit supplies additional evidence.
+        // Explicit user rules above still win. Never propagate the hint to
+        // a component of a compound or a compact phrase.
+        if followsQuantity, establishedLanguage != .english, stem.lowercased() == "шт" {
+            onKnownSource?(.russian)
+            return nil
+        }
         func compound(_ word: String) -> Bool {
+            guard word.contains(where: LexicalNormalization.hyphenCharacters.contains) else { return false }
             let parts = LexicalNormalization.hyphens(word).split(separator: "-", omittingEmptySubsequences: false)
             return (2...3).contains(parts.count) && parts.allSatisfy { !$0.isEmpty && $0.allSatisfy(\.isLetter) }
         }
@@ -139,13 +170,27 @@ public struct AutoCorrection {
             guard !word.isEmpty, word.allSatisfy({ $0.isLetter || $0 == "'" || $0 == "’" }) || compound(word) else { return false }
             return word.count <= 2 ? knownShort(word, layout) : recognizes(word.lowercased(), layout)
         }
-        // A real word wins over an accidental domain in the other layout:
-        // валюта -> dfk.nf, июль -> b.km, интересуюсь -> bynthtce.cm.
+        func preserveRussianSource(_ answer: String) -> Bool {
+            let mapped: String
+            if token == stem { mapped = answer }
+            else {
+                guard answer.hasPrefix(prefix), answer.hasSuffix(suffix) else { return false }
+                mapped = String(answer.dropFirst(prefix.count).dropLast(suffix.count))
+            }
+            return ShortSourceProtection.preservesRussian(stem, mapped: mapped, language: establishedLanguage,
+                priority: settings.prefersRussian, spelling: protectsSpelling, uncommon: prefersRussianSpelling)
+        }
         let tokenDirection = Conversion.direction(token)
         if let direction = tokenDirection {
             let source: Layout = direction == .russian ? .english : .russian
             if known(token, layout: source) || (stem != token && known(stem, layout: source)) {
-                onKnownSource?(source); return nil
+                // "ghb" is in the English subtitle list, but is also the
+                // physical spelling of при. Keep acronyms, unknown context,
+                // other layouts and normal priority conservative.
+                let contextualPreposition = source == .english && settings.prefersRussian &&
+                    establishedLanguage == .russian && (stem == "ghb" || stem == "Ghb") &&
+                    convert(stem, .russian).lowercased() == "при"
+                if !contextualPreposition { onKnownSource?(source); return nil }
             }
             if ShortSourceProtection.recognizes(token, source, establishedLanguage: establishedLanguage) { return nil }
             if stem != token, ShortSourceProtection.recognizes(stem, source, establishedLanguage: establishedLanguage) {
@@ -156,22 +201,31 @@ public struct AutoCorrection {
                 if !full.allSatisfy(\.isLetter) || !known(full, layout: direction) { return nil }
             }
         }
+        // The layout tables are immutable for this decision. Reuse complete
+        // conversions across address, mixed and ordinary recognition.
+        lazy var russianCandidate = convert(token, .russian)
+        lazy var englishCandidate = convert(token, .english)
         let literalAddress = isAddress(token) || (settings.punctuation && stem != token && isAddress(stem))
         if literalAddress {
             // Bare ASCII "domains" can themselves be a Russian word typed on
             // ABC (dfk.nf). Explicit URL/email syntax is always preserved.
-            let mapped = convert(token, .russian)
+            let mapped = russianCandidate
             guard !token.contains(where: { ":/@\\_=?#0123456789".contains($0) }),
                   mapped.allSatisfy(\.isLetter), mapped.count >= 3,
                   known(mapped, layout: .russian) else { return nil }
         }
-        let russianCandidate = convert(token, .russian)
+        // валюта -> dfk.nf and июль -> b.km must not invent domains.
         let completeRussianWord = russianCandidate != token && russianCandidate.allSatisfy(\.isLetter) &&
             russianCandidate.count >= 3 && known(russianCandidate, layout: .russian)
         if settings.addresses && settings.permits(.english) && !completeRussianWord {
             for (before, input, after) in variants {
-                let candidate = convert(input, .english)
+                let candidate = input == token ? englishCandidate : convert(input, .english)
                 if candidate != input, isAddress(candidate) {
+                    // A plain Cyrillic name can encode a convincing bare host.
+                    // Preserve the actual spelling even if it is too rare to
+                    // serve as a positive correction. Explicit URLs still work.
+                    if Conversion.direction(input) == .english, input.allSatisfy(\.isLetter),
+                       protectsSpelling?(input, .russian) == true { return nil }
                     return makeResult(before + candidate + after, .english)
                 }
             }
@@ -183,7 +237,8 @@ public struct AutoCorrection {
         // punctuation key (таймве, → таймвеб). Inspect the full token: split()
         // has already removed that comma from stem. Valid source words were
         // protected above, so ordinary punctuation on them stays unchanged.
-        let partialLayout = cyrillic && (latin || token.contains(where: { letterKeys.contains($0) }))
+        let phoneticSoftSign = cyrillic && token.contains("-") && convert("-", .russian) == "ь"
+        let partialLayout = cyrillic && (latin || phoneticSoftSign || token.contains(where: { letterKeys.contains($0) }))
         // эх / ёж consist entirely of symbol keys on ABC (including § for the
         // PC ё position). Check the same bounded wrapper variants as words,
         // so punctuation around such a word cannot hide its alphabet entirely.
@@ -208,7 +263,7 @@ public struct AutoCorrection {
             for destination in [Layout.russian, .english] where settings.permits(destination) {
                 let opposite: Layout = destination == .russian ? .english : .russian
                 for (before, input, after) in variants {
-                    let candidate = convert(input, destination)
+                    let candidate = input == token ? (destination == .russian ? russianCandidate : englishCandidate) : convert(input, destination)
                     let (mappedPrefix, word, mappedSuffix) = split(candidate)
                     // Mixed input may include a genuine English apostrophe;
                     // it remains eligible only when the complete contraction
@@ -252,11 +307,13 @@ public struct AutoCorrection {
                 let preferred = literalCandidates.filter { $0.value == longest }
                 if preferred.count == 1, let text = preferred.keys.first, let candidate = candidates[text] {
                         guard protectedMixedSpellings.allSatisfy({ $0 == String(candidate.text.filter(\.isLetter)).lowercased() }) else { return nil }
+                    if candidate.layout == .english && preserveRussianSource(candidate.text) { return nil }
                     return makeResult(candidate.text, candidate.layout)
                 }
             }
             guard candidates.count == 1, let candidate = candidates.values.first else { return nil }
             guard protectedMixedSpellings.allSatisfy({ $0 == String(candidate.text.filter(\.isLetter)).lowercased() }) else { return nil }
+            if candidate.layout == .english && preserveRussianSource(candidate.text) { return nil }
             return makeResult(candidate.text, candidate.layout)
         }
         guard let target = direction else { return nil }
@@ -271,8 +328,6 @@ public struct AutoCorrection {
         // EN ':' / '"' are RU 'Ж' / 'Э'; Mac RU '"' is EN '@', and 'ё' is '\\'.
         // A blanket symbol/capital ban discarded valid words before parsing them.
         // A correctly spelled dotted abbreviation/word pair is not a mistake.
-        let parts = stem.split(whereSeparator: { ".,…!?;:-‐‑—–".contains($0) }).map(String.init)
-        if parts.count > 1 && parts.allSatisfy({ known($0, layout: source) }) { return nil }
         var answers = Set<String>()
         var wholeWordAnswers = Set<String>()
         var answersWithConvertedPrefix = Set<String>()
@@ -284,13 +339,25 @@ public struct AutoCorrection {
             if before.count <= (encodedPrefixIndex ?? 0) { answersWithConvertedPrefix.insert(answer) }
         }
         func accept(_ word: String, partial: Bool = false) -> Bool {
-            guard word.allSatisfy({ $0.isLetter || $0 == "'" || $0 == "’" }), !word.isEmpty else { return false }
+            guard !word.isEmpty else { return false }
+            if !word.allSatisfy({ $0.isLetter || $0 == "'" || $0 == "’" }) {
+                // Check the whole compound before interpreting comma/semicolon
+                // keys as separators. Two individually known pieces alone do
+                // not qualify as a dictionary entry.
+                guard settings.punctuation, compound(word),
+                      recognizes(word.lowercased(), target) else { return false }
+                let letters = word.filter(\.isLetter)
+                return !letters.dropFirst().contains(where: \.isUppercase) ||
+                    (settings.allowAllCaps && letters.allSatisfy(\.isUppercase))
+            }
             let capitals = word.filter(\.isLetter)
             if capitals.dropFirst().contains(where: \.isUppercase) &&
                 !(settings.allowAllCaps && capitals.count > 1 && capitals.allSatisfy(\.isUppercase)) &&
                 !(!capitals.allSatisfy(\.isUppercase) && CommonNames.allowsInternalCapitals(word, target)) { return false }
             if word.count <= 2 {
-                guard settings.shortWords, knownShort(word, target) else { return false }
+                let contextualPronoun = target == .russian && settings.prefersRussian &&
+                    establishedLanguage == .russian && word.lowercased() == "ею"
+                guard settings.shortWords, contextualPronoun || knownShort(word, target) else { return false }
                 if word.count == 1 {
                     // In Russian-priority mode an isolated Latin capital can
                     // be a Russian function word. A known English context still
@@ -314,8 +381,32 @@ public struct AutoCorrection {
             }
             return recognizes(word.lowercased(), target)
         }
+        // If both sides are letters there are no competing edges or
+        // separators. Avoid materializing the same word as a split fragment.
+        let mappedToken = target == .russian ? russianCandidate : englishCandidate
+        if stem.allSatisfy(\.isLetter) {
+            if stem == token, mappedToken.allSatisfy(\.isLetter) {
+                guard mappedToken != token, accept(mappedToken) else { return nil }
+                if target == .english && preserveRussianSource(mappedToken) { return nil }
+                return makeResult(mappedToken, target)
+            }
+            // Inert wrappers cannot encode a letter. Their variants have
+            // already been checked for explicit rules and address syntax.
+            if stem != token, settings.punctuation, !stem.isEmpty,
+               mappedToken.hasPrefix(prefix), mappedToken.hasSuffix(suffix),
+               mappedToken.count == token.count {
+                let inner = String(mappedToken.dropFirst(prefix.count).dropLast(suffix.count))
+                if inner.allSatisfy(\.isLetter) {
+                    guard mappedToken != token, accept(inner, partial: true) else { return nil }
+                    if target == .english && preserveRussianSource(mappedToken) { return nil }
+                    return makeResult(mappedToken, target)
+                }
+            }
+        }
+        let parts = stem.split(whereSeparator: { ".,…!?;:-‐‑—–".contains($0) }).map(String.init)
+        if parts.count > 1 && parts.allSatisfy({ known($0, layout: source) }) { return nil }
         for (before, input, after) in variants {
-            let candidate = input == token && target == .russian ? russianCandidate : convert(input, target)
+            let candidate = input == token ? mappedToken : convert(input, target)
             if accept(candidate, partial: !before.isEmpty || !after.isEmpty) {
                 let answer = before + candidate + after; record(answer, before: before)
                 if before.isEmpty && after.isEmpty { wholeWordAnswers.insert(answer) }
@@ -339,27 +430,32 @@ public struct AutoCorrection {
                 if components.count > 1 && components.allSatisfy({ accept($0, partial: true) }) { record(before + candidate + after, before: before) }
             }
         }
-        if answers.isEmpty && settings.punctuation {
+        if answers.isEmpty && settings.punctuation && parts.count > 1 {
             // Literal punctuation may separate two mistyped words without a
             // space. Do not split comma/period inside a recognized whole word.
-            let components = stem.split(whereSeparator: { ".,…!?;:-‐‑—–".contains($0) }).map(String.init)
-            if components.count > 1 {
-                var result = prefix; var current = ""; var didChange = false; var valid = true
-                func flush() {
-                    guard !current.isEmpty else { return }
-                    if known(current, layout: source) { valid = false }
-                    else if let correction = detect(current, recognizes: recognizes, recognizesFragment: recognizesFragment, recognizesBackoff: recognizesBackoff, isAddress: isAddress, settings: settings,
-                                                    establishedLanguage: establishedLanguage, exclusions: exclusions, rules: compiledRules, convert: convert), correction.layout == target {
-                        result += correction.text; didChange = true
-                    } else { valid = false }
-                    current = ""
+            var result = prefix; var current = ""; var didChange = false; var valid = true
+            func flush() {
+                guard !current.isEmpty else { return }
+                if known(current, layout: source) { valid = false }
+                else if let correction = detect(current, recognizes: recognizes, recognizesFragment: recognizesFragment, recognizesBackoff: recognizesBackoff, protectsSpelling: protectsSpelling, prefersRussianSpelling: prefersRussianSpelling, isAddress: isAddress, settings: settings,
+                                                establishedLanguage: establishedLanguage, exclusions: exclusions, rules: compiledRules, convert: convert), correction.layout == target {
+                    result += correction.text; didChange = true
+                } else { valid = false }
+                current = ""
+            }
+            for char in stem {
+                if ".,…!?;:-‐‑—–".contains(char) { flush(); result.append(char) }
+                else { current.append(char) }
+            }
+            flush()
+            if valid && didChange {
+                // A long or title-cased compound can be recognized by
+                // parts. Never accept a fragment that silently lost a
+                // letter to a comma, opening bracket or phonetic ь key.
+                if !stem.contains(where: LexicalNormalization.hyphenCharacters.contains) ||
+                    (encodedPrefixIndex == nil && result == prefix + convert(stem, target)) {
+                    answers.insert(result + suffix)
                 }
-                for char in stem {
-                    if ".,…!?;:-‐‑—–".contains(char) { flush(); result.append(char) }
-                    else { current.append(char) }
-                }
-                flush()
-                if valid && didChange { answers.insert(result + suffix) }
             }
         }
         if encodedPrefixIndex != nil, !answersWithConvertedPrefix.isEmpty {
@@ -388,8 +484,17 @@ public struct AutoCorrection {
             answers = [russianCandidate]
         }
         guard answers.count == 1, let answer = answers.first, answer != token else { return nil }
-        let answerLetters = String(answer.filter(\.isLetter)).lowercased()
+        lazy var answerLetters = String(answer.filter(\.isLetter)).lowercased()
         guard protectedRareSpellings.allSatisfy({ $0 == answerLetters }) else { return nil }
+        if target == .russian, !wholeWordAnswers.contains(answer),
+           let protectsSpelling, answer.contains(where: { !$0.isLetter }) {
+            // Validate only a proposed split, never every keystroke. A letter
+            // on a punctuation key must not disappear from a real rare word.
+            let unsplit = stem == token ? russianCandidate : convert(stem, .russian)
+            if russianCandidate.count > answerLetters.count && protectsSpelling(russianCandidate, .russian) { return nil }
+            if unsplit != russianCandidate && unsplit.count > answerLetters.count && protectsSpelling(unsplit, .russian) { return nil }
+        }
+        if target == .english && preserveRussianSource(answer) { return nil }
         return makeResult(answer, target)
     }
 }

@@ -18,6 +18,22 @@ public struct KeyboardLayoutTable {
     public let characters: [PhysicalKey: String]
     private let inverse: [String: PhysicalKey]
     private let typingInverse: [String: PhysicalKey]
+    // A compact index for the common single-scalar input. The first 128
+    // positions are ASCII, followed by U+0400...U+045F (including Ё/ё).
+    // Both maps are derived from the same Apple tables as the general path.
+    private let inputSlots: [UInt8]
+    private let outputScalars: [Unicode.Scalar?]
+
+    private static func inputIndex(_ value: UInt32) -> Int? {
+        if value < 128 { return Int(value) }
+        if (0x400...0x45F).contains(value) { return Int(value) - 0x400 + 128 }
+        return nil
+    }
+
+    // On ABC and U.S. the Option+E combination may be silent until the
+    // following key. Only trust combinations checked with dead keys enabled.
+    private let acuteKeys: [PhysicalKey: Bool]
+    private let separateAcuteFollowers: Set<PhysicalKey>
     public init?(id: String) {
         self.init(id: id, keyboardType: UInt32(LMGetKbdType()))
     }
@@ -61,7 +77,67 @@ public struct KeyboardLayoutTable {
             }
         }
         guard characters.count > 40 else { return nil }
+        var acuteKeys: [PhysicalKey: Bool] = [:]
+        var separateFollowers = Set<PhysicalKey>()
+        if InputSources.englishIDs.contains(id) {
+            func compose(_ key: PhysicalKey, state: inout UInt32) -> String? {
+                let modifiers: UInt32 = (key.shift ? 2 : 0) | (key.capsLock ? 4 : 0) | (key.option ? 8 : 0)
+                var length = 0, units = [UniChar](repeating: 0, count: 8)
+                guard UCKeyTranslate(table, key.code, UInt16(kUCKeyActionDown), modifiers,
+                                     keyboardType, 0, &state, units.count, &length, &units) == noErr else { return nil }
+                return String(decoding: units.prefix(length), as: UTF16.self)
+            }
+            var pendingState: UInt32?
+            for (key, value) in characters where key.option && key.code == kVK_ANSI_E && value == "´" {
+                var state: UInt32 = 0
+                let output = compose(key, state: &state)
+                if state == 0, output == "´" {
+                    acuteKeys[key] = false
+                } else if state != 0, output == "", pendingState == nil || pendingState == state {
+                    acuteKeys[key] = true
+                    pendingState = state
+                }
+            }
+            if let pendingState {
+                for (key, value) in characters where !key.option {
+                    var state = pendingState
+                    if compose(key, state: &state) == "´" + value, state == 0 {
+                        separateFollowers.insert(key)
+                    }
+                }
+            }
+        }
+        var slots = [UInt8](repeating: 0, count: 128 + 96)
+        // The layout snapshot above covers key codes 0...102.
+        var scalars = [Unicode.Scalar?](repeating: nil, count: 1 + 2 * 103)
+        // Slot zero means no source key. The inverse intentionally contains
+        // only plain and Shift keys and retains the ANSI/ISO preference.
+        for (key, value) in characters where !key.option && !key.capsLock {
+            let slot = 1 + Int(key.code) * 2 + (key.shift ? 1 : 0)
+            let scalar = value.unicodeScalars.first!
+            scalars[slot] = scalar
+            if let index = Self.inputIndex(scalar.value), inverse[value] == key {
+                slots[index] = UInt8(slot)
+            }
+        }
+        self.inputSlots = slots; self.outputScalars = scalars
+        self.acuteKeys = acuteKeys; self.separateAcuteFollowers = separateFollowers
         self.id = id; self.characters = characters; self.inverse = inverse; self.typingInverse = typingInverse
+    }
+
+    func phoneticAccent(_ key: PhysicalKey, target: KeyboardLayoutTable) -> TypingBuffer.PhoneticAccent? {
+        guard target.id == "com.apple.keylayout.Russian-Phonetic",
+              let pending = acuteKeys[key], let value = target.characters[key],
+              value == "ё" || value == "Ё" else { return nil }
+        return .init(source: id, letter: value, pending: pending)
+    }
+
+    func separateFollower(_ key: PhysicalKey, target: KeyboardLayoutTable) -> String? {
+        guard target.id == "com.apple.keylayout.Russian-Phonetic", separateAcuteFollowers.contains(key),
+              let text = characters[key], let position = inverse[text],
+              let letter = target.characters[key], letter.first?.isLetter == true,
+              target.characters[position] == letter else { return nil }
+        return text
     }
     public func key(for character: String) -> PhysicalKey? { inverse[character] }
     public func character(code: UInt16, shift: Bool, capsLock: Bool, option: Bool = false) -> String? {
@@ -69,8 +145,28 @@ public struct KeyboardLayoutTable {
         // also differ between Russian, Russian-PC and ABC: use Apple's data.
         characters[PhysicalKey(code: code, shift: shift, option: option, capsLock: capsLock)]
     }
-    public func convert(_ text: String, to target: KeyboardLayoutTable) -> String {
+    public func convert(_ text: String, to target: KeyboardLayoutTable,
+                        phoneticAccent: TypingBuffer.PhoneticAccent? = nil) -> String {
+        // Fall back for the entire string on a combining mark or any other
+        // non-indexed scalar. A prefix may form part of the same grapheme.
+        var converted = ""
+        converted.reserveCapacity(text.utf8.count)
+        for scalar in text.unicodeScalars {
+            guard let index = Self.inputIndex(scalar.value) else {
+                return convertGraphemes(text, to: target, phoneticAccent: phoneticAccent)
+            }
+            converted.unicodeScalars.append(target.outputScalars[Int(inputSlots[index])] ?? scalar)
+        }
+        return converted
+    }
+
+    private func convertGraphemes(_ text: String, to target: KeyboardLayoutTable,
+                                  phoneticAccent: TypingBuffer.PhoneticAccent?) -> String {
         String(text.map { char in
+            // A plain acute, pasted text or manual conversion is never proof
+            // of the physical key. Only the verified input path supplies it.
+            if char == "´", let accent = phoneticAccent, !accent.pending, accent.source == id,
+               target.id == "com.apple.keylayout.Russian-Phonetic" { return Character(accent.letter) }
             guard let key = inverse[String(char)], let result = target.characters[key], result.count == 1 else { return char }
             return result.first!
         })

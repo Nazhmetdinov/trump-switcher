@@ -71,6 +71,8 @@ public enum CommonNames {
     // identifiers such as jOhN or sVeLtE. Only reviewed brand spellings can
     // bypass the normal internal-capital guard; title case needs no exception.
     private static let internalCapitals = words("""
+    YouTrack iMessage OpenStreetMap iPadOS PowerPoint iTerm eBay
+    WebSocket OAuth WebRTC OpenSSL NodeJS McKenna McLeod
     iPhone iPad iMac MacBook macOS iOS iCloud AirPods OneDrive FaceTime TouchID FaceID
     AirDrop AirPlay AirTag HomeKit TestRail TypeScript JavaScript LinkedIn
     WhatsApp WeChat YouTube TikTok AliExpress PayPal PlayStation JetBrains

@@ -64,12 +64,16 @@ func reviewedVocabularyChecks(dictionary: LocalDictionary) -> Int {
                 print("Reviewed corpus \(layout) \(russianID)/\(englishID): \(words.count) entries, \(exact) exact / \(ambiguous) skipped or ambiguous bare spellings")
             }
             for brand in ["AirDrop", "AirPlay", "AirTag", "HomeKit", "TestRail", "TypeScript", "JavaScript", "LinkedIn", "iPhone", "ChatGPT", "GitHub", "PlayStation", "JetBrains", "PyCharm", "NumPy", "PyTorch", "ClickHouse", "FastAPI",
-                          "McDonald", "O'Connor", "O'Brien", "O’Connor", "O’Brien"] {
+                          "YouTrack", "iMessage", "OpenStreetMap", "iPadOS", "PowerPoint", "iTerm", "eBay",
+                          "WebSocket", "OAuth", "WebRTC", "OpenSSL", "NodeJS",
+                          "McKenna", "McLeod", "McDonald", "O'Connor", "O'Brien", "O’Connor", "O’Brien"] {
                 let wrong = english.convert(brand, to: russian)
                 let result = detect(wrong)
                 expect(result == brand, "canonical brand capitals: \(brand), \(russianID)")
+                expect(detect(brand) == nil, "valid canonical spelling unchanged: \(brand), \(russianID)")
             }
-            for identifier in ["aIrDrop", "JavaSCript", "jOhN", "sVeLtE", "iPhOnE", "maXim", "телеГрам"] {
+            for identifier in ["aIrDrop", "JavaSCript", "jOhN", "sVeLtE", "iPhOnE", "maXim", "телеГрам",
+                               "yOuTrack", "iMeSSage", "OpenStreetMaP", "McKeNNa", "webSoCKET"] {
                 let wrong = identifier.first?.isASCII == true ? english.convert(identifier, to: russian) : russian.convert(identifier, to: english)
                 expect(detect(wrong) == nil, "name list must not license arbitrary internal capitals: \(identifier)")
             }
@@ -78,12 +82,31 @@ func reviewedVocabularyChecks(dictionary: LocalDictionary) -> Int {
             }
             for (word, target) in [("нейронка", Layout.russian), ("войсами", .russian), ("голосовуху", .russian),
                                    ("запинить", .russian), ("расшарили", .russian), ("шэрить", .russian), ("задеплоили", .russian), ("Артём", .russian), ("Алексеевна", .russian),
+                                   ("имба", .russian), ("апрув", .russian), ("апрувом", .russian), ("хотфикс", .russian), ("хотфиксом", .russian),
+                                   ("Тинькоффом", .russian), ("Хабр", .russian), ("Анюта", .russian), ("Люся", .russian),
+                                   ("Собчак", .russian), ("Лейбниц", .russian), ("Монблан", .russian), ("Ижевск", .russian), ("Шукшин", .russian),
+                                   ("Алия", .russian), ("Ильичом", .russian), ("Фёдоровной", .russian), ("Соловьёвой", .russian),
+                                   ("апрувнуть", .russian), ("допушить", .russian), ("релизнули", .russian), ("рилсами", .russian),
+                                   ("мемасики", .russian), ("кринжово", .russian), ("дропнуть", .russian), ("чатиком", .russian), ("асап", .russian),
+                                   ("фрукт", .russian), ("суде", .russian), ("сыр", .russian),
+                                   ("Adidas", .english), ("Maeve", .english), ("Priyanka", .english), ("mergeable", .english),
                                    ("cloudflare", .english), ("Kubernetes", .english), ("Jessica", .english), ("refactoring", .english)] {
                 let wrong = target == .russian ? russian.convert(word, to: english) : english.convert(word, to: russian)
                 // Phonetic can produce genuine source-language words. Such
                 // collisions must stay untouched, never forcibly disambiguated.
                 if russianID != "com.apple.keylayout.Russian-Phonetic" {
                     expect(detect(wrong) == word, "required unambiguous name/brand/slang: \(word)")
+                }
+            }
+            if russianID != "com.apple.keylayout.Russian-Phonetic" {
+                // Shift + apostrophe is Э. A trailing punctuation mark must not
+                // turn that first letter into a quote and shorten the name.
+                for word in ["Элина", "Элине", "Элиной", "имба", "Собчак", "Лейбниц", "Монблан"] {
+                    let wrong = russian.convert(word, to: english)
+                    for (left, right) in [("", "!"), ("", ","), ("", "."), ("", "…"), ("(", ")"), ("«", "»")] {
+                        let input = left + wrong + right
+                        expect(detect(input) == left + word + right, "complete decorated word: \(input), \(russianID)")
+                    }
                 }
             }
         }

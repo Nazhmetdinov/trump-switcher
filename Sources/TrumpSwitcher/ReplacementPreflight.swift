@@ -208,11 +208,19 @@ enum ReplacementPreflight {
 
     /// A worker result is only a proposal. Recheck the actual focus and caret
     /// immediately before posting deletion, with no retry or delayed mutation.
-    static func isCurrent(_ context: Context, original: String, pid: pid_t) -> Bool {
+    static func isCurrent(_ context: Context, original: String, pid: pid_t,
+                          deadline: TimeInterval? = nil) -> Bool {
+        // The worker may finish only a few milliseconds before a typing
+        // deadline. Never start a full new 25 + 30 ms synchronous wait.
+        func remaining(_ limit: TimeInterval) -> TimeInterval {
+            guard let deadline else { return limit }
+            return BoundaryReadTiming.budget(until: deadline, at: ProcessInfo.processInfo.systemUptime, limit: limit)
+        }
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-              case .field(let current) = DirectWordReplacement.resolveFocus(pid: pid, budget: 0.025),
+              case .field(let current) = DirectWordReplacement.resolveFocus(pid: pid, budget: remaining(0.025)),
               CFEqual(current, context.element),
-              case .matches(let fresh) = checkCurrent(original: original, element: current, insertingSpace: context.insertingSpace, textMethod: context.textMethod) else { return false }
+              case .matches(let fresh) = checkCurrent(original: original, element: current, budget: remaining(0.030),
+                  insertingSpace: context.insertingSpace, textMethod: context.textMethod) else { return false }
         return fresh.selection == context.selection && fresh.beforeCaret == context.beforeCaret &&
                fresh.afterCaret == context.afterCaret
     }
@@ -294,15 +302,14 @@ enum ReplacementPreflight {
         func prepare(_ element: AXUIElement) -> Bool {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0, cancellation?.isActive != false else { return false }
-            AXUIElementSetMessagingTimeout(element, Float(min(0.005, remaining)))
-            return true
+            return AXUIElementSetMessagingTimeout(element, Float(min(0.005, remaining))) == .success
         }
         func child(_ element: AXUIElement) -> (AXError, AXUIElement?) {
             guard prepare(element) else { return (.cannotComplete, nil) }
             var value: CFTypeRef?
             let error = AXUIElementCopyAttributeValue(element, kAXFocusedUIElementAttribute as CFString, &value)
             guard error == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return (error, nil) }
-            return (.success, value as! AXUIElement)
+            return (.success, (value as! AXUIElement))
         }
         let root = AXUIElementCreateApplication(pid)
         ApplicationFocusBootstrap.prepare(root, budget: deadline - ProcessInfo.processInfo.systemUptime)
@@ -330,7 +337,7 @@ enum ReplacementPreflight {
         var actualPID: pid_t = 0
         guard AXUIElementGetPid(element, &actualPID) == .success else { return .unavailable }
         guard actualPID == pid else { return .unsafe }
-        AXUIElementSetMessagingTimeout(element, Float(min(0.015, budget)))
+        guard AXUIElementSetMessagingTimeout(element, Float(min(0.015, budget))) == .success else { return .unavailable }
         let names = [kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent", kAXEnabledAttribute] as CFArray
         var values: CFArray?
         let error = AXUIElementCopyMultipleAttributeValues(element, names, [], &values)
@@ -374,8 +381,7 @@ enum ReplacementPreflight {
         func prepare() -> Bool {
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0, cancellation?.isActive != false else { return false }
-            AXUIElementSetMessagingTimeout(element, Float(min(0.015, remaining)))
-            return true
+            return AXUIElementSetMessagingTimeout(element, Float(min(0.015, remaining))) == .success
         }
         func failure(_ error: AXError) -> KeyboardReplacementMode {
             switch error {
@@ -429,7 +435,9 @@ enum ReplacementPreflight {
         guard !original.isEmpty, original.utf16.count <= 128 else { return .reject("Недопустимая длина проверяемого слова") }
         guard budget > 0 else { return .retry("Истёк срок проверки слова") }
         let deadline = ProcessInfo.processInfo.systemUptime + budget
-        AXUIElementSetMessagingTimeout(element, Float(min(0.015, budget)))
+        guard AXUIElementSetMessagingTimeout(element, Float(min(0.015, budget))) == .success else {
+            return .retry("Не удалось ограничить время проверки поля")
+        }
         var values: CFArray?
         let attributes = [kAXSelectedTextRangeAttribute, kAXNumberOfCharactersAttribute,
                           kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent", kAXEnabledAttribute] as CFArray

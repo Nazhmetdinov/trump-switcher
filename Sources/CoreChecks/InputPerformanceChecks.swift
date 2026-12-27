@@ -103,21 +103,21 @@ func benchmarkInputPerformance() {
         let rules = CompiledCorrectionRules(settings.rules)
         for token in corpus {
             let a = AutoCorrection.detect(token, recognizes: dictionary.recognizes,
-                recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff,
+                recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff, protectsSpelling: dictionary.protectsSpelling,
                 settings: settings, exclusions: exclusions)
             let b = AutoCorrection.detect(token, recognizes: dictionary.recognizes,
-                recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff,
+                recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff, protectsSpelling: dictionary.protectsSpelling,
                 settings: settings, exclusions: exclusions, rules: rules)
             precondition(a?.text == b?.text && a?.layout == b?.layout)
         }
         _ = measure("linear rules=\(ruleCount)") { token in
             AutoCorrection.detect(token, recognizes: dictionary.recognizes,
-                recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff,
+                recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff, protectsSpelling: dictionary.protectsSpelling,
                 settings: settings, exclusions: exclusions)
         }
         _ = measure("indexed rules=\(ruleCount)") { token in
             AutoCorrection.detect(token, recognizes: dictionary.recognizes,
-                recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff,
+                recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff, protectsSpelling: dictionary.protectsSpelling,
                 settings: settings, exclusions: exclusions, rules: rules)
         }
     }

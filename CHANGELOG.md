@@ -1,5 +1,33 @@
 # История изменений / Changelog
 
+## 0.6.56 · build 95 · 2026-12-27
+
+- Словарные написания вроде «хэш» и «Фишберн» защищены от замены на сочетания с непарными знаками или случайными разделителями. В английской фразе сохраняется прежнее распознавание.
+- В режиме «Русский — основной язык» свитчер учитывает редкие написания и сокращения внутри русской фразы. Сочетание «5 шт» сохраняется по признаку количества. Отдельные `шт`, `ща`, `ша`, `гы` по-прежнему могут исправляться на `in`, `of`, `if`, `us`.
+- Ускорены обработка раскладок, разбор пунктуации и проверка адресов. Некоторым коротким словам с запятой и точкой раньше требовался повторный поиск по словарю. Теперь такие варианты проверяются при загрузке.
+- Для известного текстового поля первая проверка начинается сразу после возврата события. Сохранены проверка текста и фокуса, а также пауза для редакторов, которые не подтверждают текст.
+
+English
+
+- Protect Russian dictionary spellings from unmatched punctuation and unintended word splits. Preserve English corrections in established English text.
+- In Russian-priority mode, use the surrounding language to protect uncommon Russian spellings. Keep `5 шт` intact without disabling standalone English function words.
+- Speed up keyboard conversion, punctuation and address checks. Precompute spelling decisions for short Russian words followed by the comma and period keys.
+- Start the first read of a known field on the next event-loop turn. Retain focus and text checks and the settling interval for opaque editors.
+
+## 0.6.55 · build 94 · локальная сборка / local build
+
+- В английской фразе отдельные буквы сохраняют раскладку, например в `press f to continue`. В русском тексте английское название продукта больше не меняет контекст следующего короткого слова. Новая строка сбрасывает подсказку о языке.
+- Словарь пополнили 186 написаний и 13 проверенных вариантов регистра. Добавлена защита редких имён от превращения в адреса. Свитчер проверяет составное слово целиком, прежде чем разбирать отдельные части.
+- Для русской фонетической раскладки учитывается физическая клавиша «ё». Незавершённое сочетание клавиш или несовпадение текста в редакторе блокирует замену.
+- Статусы в меню и настройках учитывают паузу, доступ, наличие раскладок и выбранные направления. Пауза останавливает подготовку браузеров. Горячая клавиша учитывает исключения приложений.
+
+English
+
+- Single letters in English phrases stay in English. A product name in Russian prose preserves the preceding language hint. A line break clears the hint.
+- Added 186 spellings and 13 reviewed capitalization patterns. Rare names get additional protection against accidental domain conversion. Compound recognition checks the complete spelling before attempting a split.
+- Russian Phonetic now handles the physical key for ё. It leaves unfinished accents and unverified editor text alone.
+- Settings and the menu bar share readiness checks. Pausing stops browser preparation, and manual correction respects excluded apps.
+
 ## 0.6.54 · build 93 · 2026-11-19
 
 - Исправлен пропуск первого слова после перехода к началу или концу строки через ⌘ и стрелку. При быстром наборе после щелчка запоздалый ответ редактора о положении курсора больше не обрезает уже набранное начало слова. Перед заменой свитчер сверяет слово с текстом у курсора.

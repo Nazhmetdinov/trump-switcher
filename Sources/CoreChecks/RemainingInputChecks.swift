@@ -42,7 +42,7 @@ func remainingInputChecks() -> Int {
     expect(ApplicationActivationPolicy.decision(notifiedPID: 200, frontmostPID: 200, buffer: buffer,
         hasPendingInput: true, trackedPID: 200, receiptAlreadyApplied: true) == .refreshOnly,
         "same handled receipt does not cancel a held boundary")
-    receipts.record(processID: 100)
+    _ = receipts.record(processID: 100)
     let returned = receipts.record(processID: 200)
     buffer.append("r")
     expect(returned.sequence != adopted, "leaving and returning creates a different receipt")

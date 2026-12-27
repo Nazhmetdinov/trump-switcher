@@ -3,10 +3,19 @@ import Foundation
 /// Only the current physically typed token; never a document or previous words.
 public struct TypingBuffer {
     public private(set) var token = ""
+    public struct PhoneticAccent {
+        let source: String
+        let letter: String
+        public internal(set) var pending: Bool
+    }
+    public private(set) var phoneticAccent: PhoneticAccent?
     private var accepting = true
     private var wholeSelection = false
     private var awaitingClickFocus = false
     public private(set) var requiresVerifiedText = false
+    // One bit for "5 шт". Never retain the quantity itself.
+    public private(set) var followsQuantity = false
+    public mutating func clearQuantityHint() { followsQuantity = false }
     public var isAccepting: Bool { accepting }
     public var isAtWordBoundary: Bool { accepting && token.isEmpty }
     public func afterCancellation(preserveEmptyBoundary: Bool = false) -> TypingBuffer {
@@ -26,6 +35,8 @@ public struct TypingBuffer {
 
     public mutating func reset(startOfWord: Bool = true) {
         token = ""
+        followsQuantity = false
+        phoneticAccent = nil
         accepting = startOfWord
         wholeSelection = false
         awaitingClickFocus = false
@@ -72,8 +83,38 @@ public struct TypingBuffer {
     public mutating func updateFocus(changed: Bool) {
         if changed { reset() }
     }
+    /// Record only a physical ABC/U.S. key corresponding to Russian Phonetic
+    /// ё/Ё. The caller passes the event through unchanged. A pending accent
+    /// must produce *two* visible characters before any proposal is valid.
+    public mutating func capturePhoneticKey(_ key: PhysicalKey, payload: String?,
+                                            source: KeyboardLayoutTable, target: KeyboardLayoutTable?) -> Bool {
+        if let accent = phoneticAccent, accent.pending {
+            guard let target, source.id == accent.source,
+                  let next = source.separateFollower(key, target: target),
+                  payload == nil || payload == next || payload == "´" + next else {
+                // E.g. Option+E followed by E composes é. Space emits only
+                // the accent, so it is not a trustworthy word boundary.
+                reset(startOfWord: false)
+                return true
+            }
+            phoneticAccent?.pending = false
+            append(next)
+            return true
+        }
+        guard accepting, key.option, let target, let accent = source.phoneticAccent(key, target: target) else { return false }
+        guard phoneticAccent == nil, token.count < 128, payload == nil || payload == "´" else {
+            reset(startOfWord: false)
+            return true
+        }
+        wholeSelection = false
+        token += "´"
+        phoneticAccent = accent
+        requiresVerifiedText = true
+        return true
+    }
     public mutating func append(_ text: String) {
         guard accepting else { return }
+        guard phoneticAccent?.pending != true else { reset(startOfWord: false); return }
         wholeSelection = false
         let allowed = "«»“”‘’„‚…—–‐‑§±`[];'.,/~{}:\"<>?!()@#$%^&*+-=_|\\№"
         guard text.utf16.count == 1, let char = text.first,
@@ -87,10 +128,14 @@ public struct TypingBuffer {
         if wholeSelection { reset(); return }
         guard accepting, !token.isEmpty else { reset(startOfWord: false); return }
         token.removeLast()
+        if phoneticAccent != nil && !token.contains("´") { phoneticAccent = nil }
     }
-    public mutating func finishWord() -> String? {
-        let result = accepting && !token.isEmpty ? token : nil
+    public mutating func finishWord(endingInSpace: Bool = false) -> String? {
+        let result = accepting && !token.isEmpty && phoneticAccent?.pending != true ? token : nil
         reset()
+        if endingInSpace, let result {
+            followsQuantity = result.utf8.allSatisfy { (48...57).contains($0) }
+        }
         return result
     }
 }

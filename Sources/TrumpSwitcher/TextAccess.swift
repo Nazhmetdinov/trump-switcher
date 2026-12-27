@@ -12,8 +12,11 @@ final class TextAccess {
     private let dictionary = LocalDictionary.shared
     private let keyboard = KeyboardLayouts()
     var settings = CorrectionSettings()
-    var dictionariesAvailable: Bool { dictionary.available }
+    var dictionariesAvailable: Bool { dictionary.bundledAvailable }
     var dictionaryStatus: String { dictionary.status }
+    func permitsApplication(_ id: String) -> Bool {
+        !id.isEmpty && !Conversion.deniedApp(id) && !settings.excludesApp(id)
+    }
     private var pollPosition: (element: AXUIElement, pid: pid_t, range: CFRange)?
     private var converting = false
     private(set) var automaticCorrections = 0
@@ -41,7 +44,7 @@ final class TextAccess {
         guard let appID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
               !["com.apple.dt.Xcode", "com.microsoft.VSCode", "com.jetbrains.", "com.todesktop."]
                 .contains(where: { appID.hasPrefix($0) }),
-              !Conversion.deniedApp(appID) else {
+              permitsApplication(appID) else {
             onResult("Авто: приложение исключено из исправлений.")
             return nil
         }
@@ -62,8 +65,8 @@ final class TextAccess {
         } catch { return nil }
         return { [weak self] in
             guard let self, !self.converting, self.sameFocus(element, pid), let now = try? self.range(element),
-                  now.length == 0, now.location == before.location || now.location == before.location + 1 else { return }
-            do { onResult(try self.convert(automatic: true)) }
+                  now.length == 0, now.location == before.location || now.location - before.location == 1 else { return }
+            do { onResult(try self.convert(automatic: true, expectedPID: pid)) }
             catch let failure as AccessFailure { onResult(failure.message) }
             catch { onResult("Авто: редактор не поддерживается.") }
         }
@@ -78,7 +81,7 @@ final class TextAccess {
         guard AXIsProcessTrusted() else { throw AccessFailure.refused("Разрешите «Универсальный доступ» в настройках macOS.") }
         guard !IsSecureEventInputEnabled() else { throw AccessFailure.refused("Защищённый ввод: исправление отключено.") }
         guard let app = NSWorkspace.shared.frontmostApplication,
-              let id = app.bundleIdentifier, !Conversion.deniedApp(id),
+              let id = app.bundleIdentifier, permitsApplication(id),
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
             throw AccessFailure.refused("В этом приложении исправление отключено.")
         }
@@ -104,7 +107,7 @@ final class TextAccess {
             var raw: CFTypeRef?
             let result = AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &raw)
             if result == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() {
-                rawFocus = raw as! AXUIElement; break
+                rawFocus = (raw as! AXUIElement); break
             }
             guard result == .success || result == .noValue || result == .cannotComplete || result == .failure else { break }
             let wait = min(0.002, focusDeadline - ProcessInfo.processInfo.systemUptime)
@@ -157,24 +160,13 @@ final class TextAccess {
         // A missing optional attribute is allowed; a failed AX transport is
         // never interpreted as unprotected/enabled. Read the safety fields as
         // one snapshot so later capability checks cannot weaken a timeout.
-        AXUIElementSetMessagingTimeout(element, 0.05)
+        guard AXUIElementSetMessagingTimeout(element, 0.05) == .success else { return false }
         let names = [kAXRoleAttribute, kAXSubroleAttribute, "AXProtectedContent", kAXEnabledAttribute] as CFArray
         var values: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(element, names, [], &values) == .success,
-              let items = values as? [Any], items.count == 4,
-              let role = items[0] as? String else { return false }
-        for item in items.dropFirst() {
-            let raw = item as CFTypeRef
-            if CFGetTypeID(raw) == AXValueGetTypeID(), AXValueGetType(raw as! AXValue) == .axError {
-                var error = AXError.failure
-                guard AXValueGetValue(raw as! AXValue, .axError, &error),
-                      error == .attributeUnsupported || error == .noValue || error == .notImplemented else { return false }
-            }
-        }
-        let subrole = items[1] as? String
-        let protected = items[2] as? Bool
-        let enabled = items[3] as? Bool
-        guard KeyboardSafety.allowed(role: role, subrole: subrole, protected: protected, enabled: enabled) else { return false }
+              let items = values as? [Any],
+              case let .allowed(metadata) = FocusSafetyMetadata.decode(items) else { return false }
+        let role = metadata.role, subrole = metadata.subrole, enabled = metadata.enabled
         if Conversion.allowedField(role: role, subrole: subrole, enabled: enabled) { return true }
         let ancestor = value(element, "AXEditableAncestor")
         let editableRoot = ancestor.map { CFGetTypeID($0) == AXUIElementGetTypeID() && CFEqual($0, element) } ?? false
@@ -435,7 +427,7 @@ final class TextAccess {
                     previous: { marker in
                         guard let previous = self.parameter(element, "AXPreviousTextMarkerForTextMarker", marker),
                               CFGetTypeID(previous) == AXTextMarkerGetTypeID() else { return nil }
-                        return previous as! AXTextMarker
+                        return (previous as! AXTextMarker)
                     }, allowed: { self.markerOwned($0, by: element) }, same: { CFEqual($0, $1) }) {
             result = AXTextMarkerRangeCreate(kCFAllocatorDefault, endpoints.0, endpoints.1)
             guard parameter(element, "AXStringForTextMarkerRange", result) as? String == text else {
@@ -494,9 +486,10 @@ final class TextAccess {
             guard result == .success else { stepStage = "error-\(result.rawValue)"; return nil }
             guard let raw, CFGetTypeID(raw) == AXTextMarkerGetTypeID() else { stepStage = "invalid"; return nil }
             guard !CFEqual(raw, marker) else { stepStage = "same"; return nil }
-            guard markerOwned(raw as! AXTextMarker, by: element) else { stepStage = "owner"; return nil }
+            let nextMarker = raw as! AXTextMarker
+            guard markerOwned(nextMarker, by: element) else { stepStage = "owner"; return nil }
             stepStage = "ok"
-            return raw as! AXTextMarker
+            return nextMarker
         }
         func text(_ span: AXTextMarkerRange, limit: Int, adjacent: Bool = false) -> String? {
             let measured = length(span)
@@ -729,21 +722,31 @@ final class TextAccess {
             target = CFRange(location: window.location + token.location, length: token.length)
         }
         let before = try read(element, target)
-        guard let destination = Conversion.direction(before) else {
-            throw AccessFailure.refused("Нужен текст на одном алфавите: русском или английском.")
-        }
+        let destination: Layout
         let after: String
         if automatic {
-            guard initial.length == 0,
-                  let correction = AutoCorrection.detect(before, recognizes: dictionary.recognizes, recognizesFragment: dictionary.recognizesCommon, settings: settings, convert: keyboard.convert) else {
+            guard settings.automatic, initial.length == 0,
+                  let correction = AutoCorrection.detect(before, recognizes: dictionary.recognizes, recognizesFragment: dictionary.recognizesCommon,
+                      recognizesBackoff: dictionary.recognizesBackoff, protectsSpelling: dictionary.protectsSpelling, prefersRussianSpelling: dictionary.prefersRussianSpelling,
+                      settings: settings, convert: keyboard.convert) else {
                 throw AccessFailure.refused("Авто включено · слово оставлено без изменений.")
             }
+            destination = correction.layout
             guard InputSources.available(destination) else {
                 throw AccessFailure.refused("Нет включённой стандартной раскладки для исправленного слова.")
             }
             after = correction.text
-        } else { after = keyboard.convert(before, to: destination) }
+        } else {
+            guard let layout = Conversion.direction(before) else {
+                throw AccessFailure.refused("Нужен текст на одном алфавите: русском или английском.")
+            }
+            destination = layout
+            after = keyboard.convert(before, to: destination)
+        }
         guard after != before else { throw AccessFailure.refused("Нет символов для исправления.") }
+        guard max(target.location, initial.location - target.length) <= Int.max - after.utf16.count else {
+            throw AccessFailure.refused("Редактор вернул неверное положение курсора.")
+        }
         // Check both content and cursor again immediately before mutation.
         guard sameFocus(element, pid), let current = try? range(element),
               current.location == initial.location, current.length == initial.length,

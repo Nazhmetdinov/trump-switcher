@@ -18,8 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var permissionTimer: Timer?
     private let preferences = PreferencesStore()
     private var settingsController: SettingsController?
-    private var autoEnabled = true
-    private var wasTrusted = false
+    private var requestedState: SettingsState?
     private var pauseItem: NSMenuItem!
     private var loginItem: NSMenuItem!
     private var hotkeyRegistered = false
@@ -40,7 +39,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         installApplicationMenu()
-        autoEnabled = preferences.settings.automatic
         applyLayoutPreferences(preferences.settings)
         autoMonitor.settings = preferences.settings
         access.settings = preferences.settings
@@ -50,14 +48,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         status.button?.toolTip = "Trump Switcher · ⌃⌥Пробел"
         let menu = NSMenu()
         menu.delegate = self
+        menu.autoenablesItems = false
         let title = NSMenuItem(title: "Trump Switcher · локально", action: nil, keyEquivalent: "")
+        title.isEnabled = false
         menu.addItem(title)
         resultItem = NSMenuItem(title: "Исправить: ⌃⌥Пробел", action: nil, keyEquivalent: "")
+        resultItem.isEnabled = false
         menu.addItem(resultItem)
         menu.addItem(.separator())
         autoItem = NSMenuItem(title: "Исправлять автоматически", action: #selector(toggleAuto), keyEquivalent: "")
         autoItem.target = self
-        autoItem.state = autoEnabled ? .on : .off
+        autoItem.state = preferences.settings.automatic ? .on : .off
         menu.addItem(autoItem)
         pauseItem = NSMenuItem(title: "Пауза", action: #selector(togglePause), keyEquivalent: "")
         pauseItem.target = self; menu.addItem(pauseItem)
@@ -90,14 +91,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         hotkeyRegistered = installed == noErr && registered == noErr
         if installed != noErr || registered != noErr {
-            resultItem.title = "Не удалось зарегистрировать ⌃⌥Пробел: сочетание занято."
-            menu.insertItem(NSMenuItem(title: "Ручное сочетание ⌃⌥Пробел недоступно", action: nil, keyEquivalent: ""), at: 2)
+            let warning = NSMenuItem(title: "Ручное сочетание ⌃⌥Пробел недоступно", action: nil, keyEquivalent: "")
+            warning.isEnabled = false
+            menu.insertItem(warning, at: 2)
         }
         autoMonitor.onResult = { [weak self] message in
             self?.resultItem.title = message
             self?.status.button?.toolTip = message
         }
-        wasTrusted = AXIsProcessTrusted()
         refreshAuto()
         // Enabling/removing a layout does not necessarily change the selected
         // source. Refresh even when the user stays on ABC, so a previously
@@ -108,15 +109,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceDidWake),
             name: NSWorkspace.didWakeNotification, object: nil)
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            let trusted = AXIsProcessTrusted()
-            if trusted != self.wasTrusted || (trusted && self.autoEnabled && !self.paused && !self.autoMonitor.running) { self.wasTrusted = trusted; self.refreshAuto() }
+            self?.refreshAuto(force: false)
         }
     }
 
     @objc private func inputSourcesChanged(_ notification: Notification) {
         // Catalog access and dictionary/event processing stay on main.
-        DispatchQueue.main.async { InputSources.refreshEnabledSources() }
+        DispatchQueue.main.async { [weak self] in
+            InputSources.refreshEnabledSources()
+            self?.refreshAuto(force: false)
+        }
     }
 
     @objc private func workspaceDidWake(_ notification: Notification) {
@@ -213,7 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func convert() {
-        guard !paused else { return }
+        guard !paused, !preferences.invalidSavedSettings else { return }
         guard autoMonitor.prepareManualConversion() else {
             resultItem.title = "Дождитесь окончания ввода и повторите команду"
             status.button?.toolTip = resultItem.title
@@ -229,25 +231,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func togglePause(_ sender: NSMenuItem) {
         paused.toggle()
         sender.state = paused ? .on : .off
-        updateIcon()
         refreshAuto()
+        settingsController?.updateState()
     }
 
     @objc private func toggleAuto() {
-        autoEnabled.toggle()
-        var next = preferences.settings; next.automatic = autoEnabled
-        do { try preferences.save(next) } catch { autoEnabled = preferences.settings.automatic }
-        autoMonitor.settings = preferences.settings
-        access.settings = preferences.settings
-        settingsController?.synchronize(preferences.settings)
-        autoItem.state = autoEnabled ? .on : .off
+        var next = preferences.settings
+        next.automatic.toggle()
+        do {
+            try saveSettings(next)
+            settingsController?.synchronize(next)
+        } catch {
+            resultItem.title = "Не удалось сохранить режим исправления"
+            status.button?.toolTip = resultItem.title
+        }
+    }
+
+    private func saveSettings(_ next: CorrectionSettings) throws {
+        try preferences.save(next)
+        autoItem.state = next.automatic ? .on : .off
+        applyLayoutPreferences(next)
+        autoMonitor.settings = next
+        access.settings = next
         refreshAuto()
     }
 
-    private func refreshAuto() {
+    private func desiredState() -> SettingsState {
+        // Use the enabled catalog, not a possibly stale current input source
+        // during a layout removal notification.
+        SettingsState.requested(preferences.settings, recovery: preferences.invalidSavedSettings, paused: paused,
+            trusted: AXIsProcessTrusted(), shortcut: hotkeyRegistered,
+            layouts: InputSources.sourceID(for: .russian, currentID: nil) != nil &&
+                     InputSources.sourceID(for: .english, currentID: nil) != nil,
+            dictionaries: access.dictionariesAvailable)
+    }
+
+    private func refreshAuto(force: Bool = true) {
+        let state = desiredState()
+        // Retry a failed tap, but do not reset pending input on routine timer
+        // ticks or unrelated changes to the enabled keyboard catalog.
+        guard force || state != requestedState || autoMonitor.running != (state == .ready) else { return }
+        requestedState = state
         access.resetPolling()
         autoMonitor.stop()
-        if AXIsProcessTrusted() {
+        if state.needsBrowserSupport(shortcut: hotkeyRegistered) {
             let excluded = preferences.settings.excludedApps
             if preparedBrowserExclusions != excluded {
                 browserAccessibility.stop(); browserAccessibility.start(excluded: excluded)
@@ -256,16 +283,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if preparedBrowserExclusions != nil {
             browserAccessibility.stop(); preparedBrowserExclusions = nil
         }
-        if paused { resultItem.title = "Пауза · исправление отключено" }
-        else if !autoEnabled { resultItem.title = "Ручной режим · ⌃⌥Пробел" }
-        else if !access.dictionariesAvailable { resultItem.title = "Авто недоступно: нет словарей русского и английского" }
-        else if InputSources.sourceID(for: .russian) == nil || InputSources.sourceID(for: .english) == nil {
-            resultItem.title = "Добавьте русскую и английскую раскладки в macOS → Клавиатура"
+        let running = state == .ready && autoMonitor.start()
+        switch state.actual(running: running) {
+        case .paused: resultItem.title = "Пауза · исправление отключено"
+        case .disabled: resultItem.title = "Ручной режим · ⌃⌥Пробел"
+        case .noShortcut: resultItem.title = "Автоматическое исправление выключено"
+        case .needsSettingsRecovery: resultItem.title = "Восстановите настройки Trump Switcher"
+        case .needsAccess: resultItem.title = "Нужно разрешение macOS"
+        case .needsDictionaries: resultItem.title = "Не загрузились встроенные словари"
+        case .noDirection: resultItem.title = "Выберите направление исправления в настройках"
+        case .needsLayouts: resultItem.title = "Добавьте русскую и английскую раскладки в macOS → Клавиатура"
+        case .ready: resultItem.title = preferences.settings.addresses ? "Авто включено · слова и адреса" : "Авто включено · слова"
+        case .unavailable: resultItem.title = autoMonitor.lastError.isEmpty ? "Исправление пока недоступно" : autoMonitor.lastError
         }
-        else if autoMonitor.start() { resultItem.title = "Авто включено · слова и адреса" }
-        else { resultItem.title = autoMonitor.lastError }
         updateIcon()
         status.button?.toolTip = resultItem.title
+        if !force { settingsController?.updateState() }
     }
 
     private func diagnosticsText() -> String {
@@ -278,17 +311,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func settingsState() -> SettingsState {
-        if preferences.invalidSavedSettings { return .needsSettingsRecovery }
-        if !autoEnabled { return .disabled }
-        if paused { return .paused }
-        if !AXIsProcessTrusted() { return .needsAccess }
-        if !preferences.settings.toRussian && !preferences.settings.toEnglish { return .noDirection }
-        if InputSources.sourceID(for: .russian) == nil || InputSources.sourceID(for: .english) == nil { return .needsLayouts }
-        if !access.dictionariesAvailable || !autoMonitor.running { return .unavailable }
-        return .ready
+        desiredState().actual(running: autoMonitor.running)
     }
 
     private func resumeCorrections() {
+        guard paused else { return }
         paused = false; pauseItem.state = .off; refreshAuto()
     }
 
@@ -298,7 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             status.button?.imagePosition = .imageOnly
             status.button?.image = image; status.button?.title = ""
         } else { status.button?.title = "TS" }
-        status.button?.alphaValue = paused || !autoEnabled ? 0.45 : 1
+        status.button?.alphaValue = autoMonitor.running ? 1 : 0.45
         status.button?.setAccessibilityLabel("Trump Switcher")
     }
 
@@ -309,10 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func showSettings() {
         if settingsController == nil {
             settingsController = SettingsController(settings: preferences.settings, changed: { [weak self] next in
-                guard let self else { return }
-                try self.preferences.save(next)
-                self.autoEnabled = next.automatic; self.autoItem.state = next.automatic ? .on : .off
-                self.applyLayoutPreferences(next); self.autoMonitor.settings = next; self.access.settings = next; self.refreshAuto()
+                try self?.saveSettings(next)
             }, diagnostics: { [weak self] in self?.diagnosticsText() ?? "" }, permission: { [weak self] in self?.requestAccess() },
                state: { [weak self] in self?.settingsState() ?? .unavailable }, resume: { [weak self] in self?.resumeCorrections() },
                launchAtLogin: { LaunchAtLogin.state() },

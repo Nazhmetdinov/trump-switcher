@@ -140,7 +140,7 @@ func runVocabularyMatrixAudit() throws {
                            casing: String, decoration: String, allCaps: Bool = false) throws {
                     var settings = CorrectionSettings(); settings.allowAllCaps = allCaps
                     let actual = AutoCorrection.detect(input, recognizes: dictionary.recognizes,
-                        recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff, settings: settings, convert: convert)?.text
+                        recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff, protectsSpelling: dictionary.protectsSpelling, settings: settings, convert: convert)?.text
                     let success = actual == expected
                     checked += 1; totals["checks", default: 0] += 1
                     if success { passed += 1; totals["passed", default: 0] += 1 }
@@ -163,6 +163,15 @@ func runVocabularyMatrixAudit() throws {
                     try writeFixture(fixture)
                 }
                 for word in selected[language] ?? [] {
+                    // Glyph-only fixtures cannot express the physical accent
+                    // or its pending state. The full vocabulary audit replays
+                    // every such word through UCKeyTranslate with state.
+                    if target == .russian, russianID == "com.apple.keylayout.Russian-Phonetic",
+                       word.contains("ё") || word.contains("Ё") {
+                        excluded("requires-physical-accent", word, wrong: "Option+E",
+                                 language: language, layout: russianID)
+                        continue
+                    }
                     let wrongStem = correctTable.convert(word, to: wrongTable)
                     // The source-word oracle is independent of detect(). Never
                     // select only samples that the algorithm already converts.

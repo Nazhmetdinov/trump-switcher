@@ -4,7 +4,7 @@ import Foundation
 public final class AddressRecognizer {
     public static let shared = AddressRecognizer()
     private let tlds: Set<String>
-    public var available: Bool { tlds.contains("ru") && tlds.contains("com") && tlds.count > 1000 }
+    public let available: Bool
     public var zoneCount: Int { tlds.count }
 
     public init(directory: URL? = nil) {
@@ -13,15 +13,27 @@ public final class AddressRecognizer {
             Bundle.module.url(forResource: "Dictionaries", withExtension: nil))
         let text = root.flatMap { try? String(contentsOf: $0.appendingPathComponent("iana_tlds.txt"), encoding: .utf8) } ?? ""
         tlds = Set(text.split(separator: "\n").filter { !$0.hasPrefix("#") }.map { $0.lowercased() })
+        available = tlds.count > 1000 && tlds.contains("ru") && tlds.contains("com")
     }
 
     public func recognizes(_ text: String) -> Bool {
         // Bare hosts and email domains need a dot. Explicit schemes can
         // also use a single-label host (e.g. http://localhost).
-        guard text.utf8.contains(0x2E) || text.utf8.contains(0x3A),
-              available, (3...128).contains(text.utf16.count),
-              text.unicodeScalars.allSatisfy({ (33...126).contains($0.value) }),
-              !text.contains("\\"), !text.contains("<"), !text.contains(">"), !text.contains("\"") else { return false }
+        let bytes = text.utf8
+        guard available, (3...128).contains(bytes.count),
+              bytes.contains(0x2E) || bytes.contains(0x3A) else { return false }
+        // Every accepted address is printable ASCII. In a bare host at
+        // least one dot must precede an alphanumeric label. This discards
+        // sentence endings and ellipses before allocating URL components.
+        var possibleHost = false, afterDot = false
+        for byte in bytes {
+            guard (33...126).contains(byte), byte != 0x5C, byte != 0x3C, byte != 0x3E, byte != 0x22 else { return false }
+            if byte == 0x3A || (afterDot && ((48...57).contains(byte) || (97...122).contains(byte | 32))) {
+                possibleHost = true
+            }
+            afterDot = byte == 0x2E
+        }
+        guard possibleHost else { return false }
         let lower = text.lowercased()
         if lower.hasPrefix("mailto:") { return recognizes(String(text.dropFirst(7))) }
         let schemeEnd = text.range(of: "://")
@@ -56,7 +68,7 @@ public final class AddressRecognizer {
         if let query = components.query, query.isEmpty { return false }
         if let fragment = components.fragment, fragment.isEmpty { return false }
         // Reject parser recovery such as an empty port or percent-encoded host.
-        guard validPercentEncoding(text) else { return false }
+        guard !bytes.contains(0x25) || validPercentEncoding(text) else { return false }
         return true
     }
 

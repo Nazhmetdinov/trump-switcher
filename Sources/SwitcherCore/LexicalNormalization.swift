@@ -57,8 +57,9 @@ public struct CompiledExclusions {
             }
         }
     }
+    var isEmpty: Bool { words.isEmpty && nodes.count == 1 }
     public func contains(_ word: String) -> Bool {
-        guard !words.isEmpty || nodes.count > 1 else { return false }
+        guard !isEmpty else { return false }
         let normalized = LexicalNormalization.exclusionKey(word)
         if words.contains(normalized) { return true }
         guard nodes.count > 1 else { return false }

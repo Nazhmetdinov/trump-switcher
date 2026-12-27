@@ -3,7 +3,32 @@ import UniformTypeIdentifiers
 import SwitcherCore
 
 enum SettingsState {
-    case ready, disabled, paused, needsAccess, needsLayouts, unavailable, noDirection, needsSettingsRecovery
+    case ready, disabled, paused, needsAccess, needsLayouts, needsDictionaries, unavailable, noDirection, needsSettingsRecovery, noShortcut
+
+    // The tray, settings window and restart timer must agree on when an
+    // automatic filter is wanted. A manual shortcut does not need dictionaries.
+    static func requested(_ settings: CorrectionSettings, recovery: Bool, paused: Bool,
+                          trusted: Bool, shortcut: Bool, layouts: @autoclosure () -> Bool,
+                          dictionaries: @autoclosure () -> Bool) -> Self {
+        if recovery { return .needsSettingsRecovery }
+        if paused { return .paused }
+        if !trusted { return .needsAccess }
+        if !settings.automatic { return shortcut ? .disabled : .noShortcut }
+        if !settings.toRussian && !settings.toEnglish { return .noDirection }
+        if !layouts() { return .needsLayouts }
+        if !dictionaries() { return .needsDictionaries }
+        return .ready
+    }
+
+    func actual(running: Bool) -> Self { self == .ready && !running ? .unavailable : self }
+
+    func needsBrowserSupport(shortcut: Bool) -> Bool {
+        switch self {
+        case .paused, .needsAccess, .needsSettingsRecovery, .noShortcut: return false
+        case .ready: return true
+        default: return shortcut
+        }
+    }
 }
 
 final class SettingsController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSTabViewDelegate {
@@ -31,7 +56,6 @@ final class SettingsController: NSWindowController, NSTableViewDataSource, NSTab
     private let russianLayout = NSPopUpButton()
     private let englishLayout = NSPopUpButton()
     private var editingRule: UUID?
-    private var editingLanguage: Bool?
     private var appNames: [String: String] = [:]
     private let saveRuleButton = NSButton()
     private let message = NSTextField(wrappingLabelWithString: "Изменения сохраняются автоматически на этом Mac.")
@@ -365,7 +389,7 @@ final class SettingsController: NSWindowController, NSTableViewDataSource, NSTab
             removeButtons[index]?.isEnabled = tables[index].selectedRow >= 0 && tables[index].selectedRow < numberOfRows(in: tables[index])
         }
     }
-    private func updateState() {
+    func updateState() {
         stateButton.isHidden = true; stateTitle.textColor = .labelColor
         switch state() {
         case .ready:
@@ -382,8 +406,11 @@ final class SettingsController: NSWindowController, NSTableViewDataSource, NSTab
             stateDetail.stringValue = "Включите переключатель выше. Ручная замена доступна по сочетанию Control + Option + Пробел."
         case .paused:
             stateTitle.stringValue = "Исправления на паузе"
-            stateDetail.stringValue = "Чтобы снова исправлять слова во время набора, продолжите работу."
+            stateDetail.stringValue = "Пауза временно отключает автоматическое и ручное исправление."
             stateButton.title = "Продолжить исправление"; stateButton.isHidden = false
+        case .noShortcut:
+            stateTitle.stringValue = "Ручное сочетание клавиш недоступно"; stateTitle.textColor = .systemOrange
+            stateDetail.stringValue = "Не удалось назначить Control + Option + Пробел. Освободите сочетание и перезапустите Trump Switcher или включите автоматическое исправление."
         case .needsAccess:
             stateTitle.stringValue = "Нужно разрешение macOS"; stateTitle.textColor = .systemOrange
             stateDetail.stringValue = "Откройте разрешения macOS и включите доступ для Trump Switcher. Вернитесь сюда — программа проверит разрешение сама."
@@ -396,13 +423,16 @@ final class SettingsController: NSWindowController, NSTableViewDataSource, NSTab
             stateTitle.stringValue = "Добавьте русскую и английскую раскладки"; stateTitle.textColor = .systemOrange
             stateDetail.stringValue = "В macOS → Клавиатура → Ввод текста добавьте «Русская», «Русская — ПК» или «Русская — фонетическая», а также ABC или «США». Переключатель подключится автоматически."
             stateButton.title = "Открыть настройки клавиатуры…"; stateButton.isHidden = false
+        case .needsDictionaries:
+            stateTitle.stringValue = "Не загрузились встроенные словари"; stateTitle.textColor = .systemOrange
+            stateDetail.stringValue = "Для автоматического исправления нужны словари из комплекта Trump Switcher. Установите приложение заново из полного образа."
         case .noDirection:
             stateTitle.stringValue = "Не выбран язык исправления"; stateTitle.textColor = .systemOrange
             stateDetail.stringValue = "В дополнительных настройках отключены оба языка. Включите хотя бы один или верните обычный режим."
             stateButton.title = "Выбрать, что исправлять"; stateButton.isHidden = false
         case .needsSettingsRecovery:
             stateTitle.stringValue = "Не удалось загрузить сохранённые настройки"; stateTitle.textColor = .systemOrange
-            stateDetail.stringValue = "Автоисправление выключено. Исходные данные сохранены. Загрузите ваш файл настроек или настройте программу заново."
+            stateDetail.stringValue = "Исправления отключены. Исходные данные сохранены. Загрузите ваш файл настроек или настройте программу заново."
             stateButton.title = "Открыть сохранение настроек"; stateButton.isHidden = false
         }
         if diagnosticWindow?.isVisible == true { diagnostic.string = diagnostics() }
@@ -448,7 +478,7 @@ final class SettingsController: NSWindowController, NSTableViewDataSource, NSTab
         guard let table = notification.object as? NSTableView, table === tables[2], table.selectedRow >= 0,
               table.selectedRow < settings.rules.count else { return }
         let rule = settings.rules[table.selectedRow]
-        editingRule = rule.id; editingLanguage = rule.russian
+        editingRule = rule.id
         sourceField.stringValue = rule.input; targetField.stringValue = rule.output
         // Keep the stored choice when editing; new entries infer their language by default.
         targetLayout.selectItem(at: rule.russian ? 1 : 2); saveRuleButton.title = "Сохранить изменения"
@@ -537,6 +567,7 @@ final class SettingsController: NSWindowController, NSTableViewDataSource, NSTab
             guard let self, response == .OK, let url = panel.url else { return }
             guard let id = Bundle(url: url)?.bundleIdentifier else { self.error("Не удалось добавить это приложение. Выберите другой файл приложения."); return }
             guard !self.settings.excludesApp(id) else { self.error("Это приложение уже есть в списке."); return }
+            guard self.settings.excludedApps.count < 1000 else { self.error("Достигнут предел в 1000 приложений."); return }
             var next = self.settings; next.excludedApps.append(id)
             self.appNames[id] = url.deletingPathExtension().lastPathComponent
             self.commit(next, "Добавлено. В \(self.appName(id)) исправления отключены.")
@@ -552,7 +583,6 @@ final class SettingsController: NSWindowController, NSTableViewDataSource, NSTab
             let hasRussian = text.unicodeScalars.contains { (0x0400...0x04FF).contains($0.value) }
             let hasEnglish = text.unicodeScalars.contains { (0x41...0x5A).contains($0.value) || (0x61...0x7A).contains($0.value) }
             guard hasRussian != hasEnglish else {
-                if let language = editingLanguage { russian = language; break }
                 error("В замене неясен язык. Выберите «Русский» или «Английский» в поле «Язык текста замены»."); return
             }
             russian = hasRussian
@@ -566,11 +596,24 @@ final class SettingsController: NSWindowController, NSTableViewDataSource, NSTab
         guard !settings.rules.contains(where: { $0.input == rule.input && $0.id != rule.id }) else { error("Такая замена уже есть. Выберите её в списке, чтобы изменить."); return }
         var next = settings
         if let index = next.rules.firstIndex(where: { $0.id == rule.id }) { next.rules[index] = rule }
-        else { next.rules.append(rule) }
-        if commit(next, "Замена сохранена. Она сработает по триггерам на вкладке «Главная».") { newRule() }
+        else {
+            guard next.rules.count < 1000 else { error("Достигнут предел в 1000 замен."); return }
+            next.rules.append(rule)
+        }
+        let feedback: String
+        if next.excludes(rule.input) || next.excludes(rule.output) {
+            feedback = "Замена сохранена, но заблокирована правилом из списка «Не менять»."
+        } else if !next.permits(rule.layout) {
+            feedback = "Замена сохранена. Включите её направление в «Дополнительно» → «Что исправлять»."
+        } else if !next.automatic {
+            feedback = "Замена сохранена. Для её работы включите автоматическое исправление."
+        } else {
+            feedback = "Замена сохранена."
+        }
+        if commit(next, feedback) { newRule() }
     }
     @objc private func newRule() {
-        editingRule = nil; editingLanguage = nil; sourceField.stringValue = ""; targetField.stringValue = ""
+        editingRule = nil; sourceField.stringValue = ""; targetField.stringValue = ""
         targetLayout.selectItem(at: 0); tables[2].deselectAll(nil); saveRuleButton.title = "Добавить замену"
     }
     @objc private func remove(_ sender: NSButton) {

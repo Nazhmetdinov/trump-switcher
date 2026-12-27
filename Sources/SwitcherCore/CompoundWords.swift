@@ -27,18 +27,18 @@ enum CompoundWords {
         }
     }
 
-    static func load(directory: URL?, name: String, encoding: String.Encoding, layout: Layout) -> Set<String> {
+    static func load(directory: URL?, name: String, encoding: String.Encoding, layout: Layout) -> (words: Set<String>, forbidden: Set<String>) {
         guard let url = directory?.appendingPathComponent(name + ".dic"),
               let affixURL = directory?.appendingPathComponent(name + ".aff"),
               let data = try? String(contentsOf: url, encoding: encoding),
-              let affixes = try? String(contentsOf: affixURL, encoding: encoding) else { return [] }
+              let affixes = try? String(contentsOf: affixURL, encoding: encoding) else { return ([], []) }
         var forbidden = Set<Character>(), dependent = Set<Character>()
         for line in affixes.split(separator: "\n") {
             let fields = line.split(whereSeparator: \.isWhitespace)
             guard let directive = fields.first else { continue }
-            if directive == "FLAG", fields.count != 2 || fields[1] != "UTF-8" { return [] }
+            if directive == "FLAG", fields.count != 2 || fields[1] != "UTF-8" { return ([], []) }
             if ["FORBIDDENWORD", "NEEDAFFIX", "PSEUDOROOT", "ONLYINCOMPOUND"].contains(String(directive)) {
-                guard fields.count == 2, fields[1].count == 1, let flag = fields[1].first else { return [] }
+                guard fields.count == 2, fields[1].count == 1, let flag = fields[1].first else { return ([], []) }
                 if directive == "FORBIDDENWORD" { forbidden.insert(flag) }
                 else { dependent.insert(flag) }
             }
@@ -50,13 +50,18 @@ enum CompoundWords {
             let lexeme = line.prefix { !$0.isWhitespace }
             let fields = lexeme.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
             guard let entry = fields.first else { continue }
+            // Keep explicitly forbidden spellings as negative evidence even
+            // when no hyphen is present. Never offer these as corrections.
+            if fields.count == 2, fields[1].contains(where: forbidden.contains) {
+                blocked.insert(String(entry).precomposedStringWithCanonicalMapping.lowercased())
+                continue
+            }
             guard entry.contains("-") else { continue }
             let word = String(entry).precomposedStringWithCanonicalMapping.lowercased()
             guard valid(word, layout: layout) else { continue }
             let flags = Set(fields.count == 2 ? String(fields[1]) : "")
-            if !flags.isDisjoint(with: forbidden) { blocked.insert(word) }
-            else if flags.isDisjoint(with: dependent) { words.insert(word) }
+            if flags.isDisjoint(with: dependent) { words.insert(word) }
         }
-        return words.subtracting(blocked)
+        return (words.subtracting(blocked), blocked)
     }
 }

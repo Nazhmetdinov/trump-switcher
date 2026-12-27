@@ -10,6 +10,8 @@ func runReliabilityAudit() throws {
     var rows: [[String: Any]] = []
     for id in InputSources.russianIDs {
         let ru = KeyboardLayoutTable(id: id)!
+        let phonetic = id == "com.apple.keylayout.Russian-Phonetic"
+            ? PhoneticSpellingAudit(source: en, target: ru) : nil
         let convert: (String, Layout) -> String = { text, layout in
             layout == .russian ? en.convert(text, to: ru) : ru.convert(text, to: en)
         }
@@ -23,23 +25,35 @@ func runReliabilityAudit() throws {
             let words = sourceWords.filter { dictionary.recognizes($0, target) }
             let rejectedSourceEntries = sourceWords.count - words.count
             var exact = 0, preserved = 0, collision = 0, missed = 0, incorrect = 0, changedValid = 0
+            var physicalAccents = 0, pendingAccents = 0
             var samples: [String: [String]] = [:]
             func sample(_ key: String, _ value: String) { if samples[key, default: []].count < sampleLimit { samples[key, default: []].append(value) } }
             let started = ProcessInfo.processInfo.systemUptime
             for word in words {
-                let wrong = target == .russian ? ru.convert(word, to: en) : en.convert(word, to: ru)
-                let output = AutoCorrection.detect(wrong, recognizes: dictionary.recognizes, recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff, convert: convert)?.text
+                let wrong: String, output: String?
+                if let phonetic, target == .russian, word.contains("ё") || word.contains("Ё") {
+                    // Glyph conversion would leave the intended Cyrillic ё in
+                    // the input and accidentally test mixed-script recovery.
+                    let result = phonetic.project(word, dictionary: dictionary)
+                    wrong = result.wrong; output = result.output
+                    physicalAccents += 1
+                    if result.pending { pendingAccents += 1; sample("pendingAccent", word + " / " + wrong) }
+                } else {
+                    wrong = target == .russian ? ru.convert(word, to: en) : en.convert(word, to: ru)
+                    output = AutoCorrection.detect(wrong, recognizes: dictionary.recognizes, recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff, protectsSpelling: dictionary.protectsSpelling, convert: convert)?.text
+                }
                 if output == word { exact += 1 }
                 else if wrong == word { preserved += 1 }
                 else if output == nil && dictionary.recognizes(wrong, target == .russian ? .english : .russian) { collision += 1; sample("collisions", word + " / " + wrong) }
                 else if output == nil { missed += 1; sample("missed", word + " / " + wrong) }
                 else { incorrect += 1; sample("incorrect", word + " / " + wrong + " → " + output!) }
-                if let output = AutoCorrection.detect(word, recognizes: dictionary.recognizes, recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff, convert: convert)?.text {
+                if let output = AutoCorrection.detect(word, recognizes: dictionary.recognizes, recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff, protectsSpelling: dictionary.protectsSpelling, convert: convert)?.text {
                     changedValid += 1; sample("changedValid", word + " → " + output)
                 }
             }
             let row: [String: Any] = ["layout": id, "language": language, "words": words.count,
                 "rejectedSourceEntries": rejectedSourceEntries,
+                "physicalAccentInputs": physicalAccents, "pendingAccentsIncludedInMisses": pendingAccents,
                 "exact": exact, "samePhysicalSpelling": preserved, "sourceWordCollision": collision,
                 "missedOrAmbiguous": missed, "incorrect": incorrect, "changedValid": changedValid,
                 "seconds": ProcessInfo.processInfo.systemUptime - started, "samples": samples]

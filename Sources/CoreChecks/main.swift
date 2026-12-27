@@ -19,9 +19,10 @@ if CommandLine.arguments.contains("--audit-vocabulary") {
 if CommandLine.arguments.contains("--audit-punctuation") {
     let dictionary = LocalDictionary()
     let en = KeyboardLayoutTable(id: "com.apple.keylayout.ABC")!
+    var totalFailures = 0
     for id in ["com.apple.keylayout.Russian", "com.apple.keylayout.RussianWin"] {
         let ru = KeyboardLayoutTable(id: id)!
-        var failures = 0
+        var failures = 0, literal = 0, tested = 0
         for (destination, words) in [(Layout.russian, ["привет", "для", "и", "в", "работает", "Яндекс", "такие"]),
                                       (.english, ["hello", "world", "Yandex", "thanks"])] {
             let correct = destination == .russian ? ru : en
@@ -31,18 +32,30 @@ if CommandLine.arguments.contains("--audit-punctuation") {
                                          ("", "..."), ("", "?!"), ("\"", "\""), ("(", ")"), ("", "—")] {
                     let expected = prefix + word + suffix
                     let input = correct.convert(expected, to: wrong)
+                    tested += 1
                     let result = AutoCorrection.detect(input, recognizes: dictionary.recognizes,
+                        recognizesFragment: dictionary.recognizesCommon, recognizesBackoff: dictionary.recognizesBackoff,
+                        protectsSpelling: dictionary.protectsSpelling,
                         convert: { text, target in target == .russian ? en.convert(text, to: ru) : ru.convert(text, to: en) })?.text
-                    if result != expected {
+                    // Score both physical and visible punctuation. Russian PC
+                    // swaps comma and question mark in some directions. This
+                    // never excuses a changed letter, lost mark or extra sign.
+                    let visible = correct.convert(suffix, to: wrong)
+                    let alternatives = [",": "?", "?": ",", "?!": ",!"]
+                    if id == "com.apple.keylayout.RussianWin", prefix.isEmpty,
+                       alternatives[suffix] == visible, result == word + visible {
+                        literal += 1
+                    } else if result != expected {
                         failures += 1
                         if failures <= 18 { print("\(id): \(input) => \(result ?? "SKIP") [expected \(expected)]") }
                     }
                 }
             }
         }
-        print("\(id): \(failures) failures / 121 physical punctuation fixtures")
+        totalFailures += failures
+        print("\(id): \(tested) fixtures, \(tested - literal - failures) physical matches, \(literal) literal punctuation choices, \(failures) unexpected results")
     }
-    exit(0)
+    exit(totalFailures == 0 ? 0 : 1)
 }
 
 if CommandLine.arguments.contains("--benchmark-input-performance") {
@@ -70,6 +83,7 @@ count += layoutCoverageChecks()
 count += editorCapitalizationChecks()
 count += patternExclusionChecks()
 count += pendingInputBudgetChecks()
+count += boundaryReadTimingChecks()
 count += inputPerformanceChecks()
 func check(_ condition: @autoclosure () -> Bool, _ name: String) {
     guard condition() else { fatalError("FAILED: \(name)") }
@@ -190,6 +204,10 @@ let resourceOverride = resourceArgument.flatMap { i in
 // These checks deliberately exclude NSSpellChecker: packaged data must suffice.
 let bundled = LocalDictionary(includeSystem: false, directory: resourceOverride)
 count += shortWordRecoveryChecks(dictionary: bundled)
+count += ambiguityChecks(dictionary: bundled)
+count += layoutFastPathChecks(dictionary: bundled)
+count += sourceCollisionChecks(dictionary: bundled)
+count += phoneticDeadKeyChecks(dictionary: bundled)
 count += russianPriorityChecks(dictionary: bundled)
 count += importedPolicyChecks(dictionary: bundled)
 count += release46Checks(dictionary: bundled)
